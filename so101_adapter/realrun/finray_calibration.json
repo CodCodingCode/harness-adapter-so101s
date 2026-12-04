@@ -1,0 +1,29 @@
+{
+ "about": "Fin-Ray gripper calibration on the real servos (station/finray_grip_calib.py fullcal, 2026-12-02): gripper 0 = the blades meet (stall at 35% torque), 100 = 1322 counts (116 deg) open. closed_rad/open_rad: the station model's gripper angles at 0 and 100.",
+ "left": {
+  "closed_rad": -0.283,
+  "open_rad": 1.745329,
+  "servo_min": 1678,
+  "servo_max": 3000,
+  "closes": "down",
+  "homing_offset_reg": 415,
+  "previous": {
+   "min": 1755,
+   "max": 3225,
+   "homing_offset_reg": 1543
+  }
+ },
+ "right": {
+  "closed_rad": -0.283,
+  "open_rad": 1.745329,
+  "servo_min": 1710,
+  "servo_max": 3032,
+  "closes": "up",
+  "homing_offset_reg": 1369,
+  "previous": {
+   "min": 1920,
+   "max": 3389,
+   "homing_offset_reg": 1097
+  }
+ }
+}

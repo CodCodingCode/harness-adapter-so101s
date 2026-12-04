@@ -1,0 +1,169 @@
+diff --git a/src/cap_harness/api.py b/src/cap_harness/api.py
+index 0b74fe3..bfbfe36 100644
+--- a/src/cap_harness/api.py
++++ b/src/cap_harness/api.py
+@@ -101,10 +101,14 @@ class CapApi:
+         ) = None,
+         default_camera: str = "agentview",
+         default_motion_strategy: MotionStrategy | None = None,
++        default_grasp_backend: str | None = None,
+         home_joint_positions: Mapping[str, np.ndarray] | np.ndarray | None = None,
+         recorder: object | None = None,
+     ) -> None:
+         self._adapter = adapter
++        # Used when a program keeps generate_grasps' "contact-graspnet" default on an embodiment that
++        # cannot run it (SO-101 has no depth camera).
++        self._default_grasp_backend = default_grasp_backend
+         declared_embodiment = str(getattr(adapter, "embodiment", DEFAULT_EMBODIMENT))
+         self._embodiment = (
+             declared_embodiment if declared_embodiment in JOINT_DIMENSIONS else DEFAULT_EMBODIMENT
+@@ -290,6 +294,10 @@ class CapApi:
+             raise ValueError(
+                 f"segmentation camera {segmentation.camera_name!r} does not match {camera_name!r}"
+             )
++        rgb_projection = getattr(self._adapter, "project_mask_rgb", None)
++        if callable(rgb_projection) and not np.any(camera.depth_m):
++            # No depth sensor (SO-101): the adapter places the mask in 3D from RGB geometry.
++            return rgb_projection(segmentation, camera_name, target_frame)
+         return project_mask_to_point_cloud(camera, segmentation, target_frame=target_frame)
+ 
+     def estimate_geometry(self, point_cloud: PointCloud) -> ObjectGeometry:
+@@ -312,6 +320,9 @@ class CapApi:
+         max_candidates: int = 5,
+     ) -> GraspSet:
+         provider = self._grasp_providers.get(backend)
++        if provider is None and backend == "contact-graspnet" and self._default_grasp_backend:
++            backend = self._default_grasp_backend
++            provider = self._grasp_providers.get(backend)
+         if provider is None:
+             return GraspSet(
+                 ok=False,
+@@ -1574,6 +1585,8 @@ class CapApi:
+             ("plan_standoff_pose", "geometry"),
+             ("plan_approach_pose", "geometry"),
+             ("base_pose_is_free", "geometry"),
++            ("grasp_pose", "geometry"),
++            ("look", "execution"),
+         )
+         for extension_name, capability in extensions:
+             function = getattr(self._adapter, extension_name, None)
+diff --git a/src/cap_harness/cli.py b/src/cap_harness/cli.py
+index f735146..0cc0d7e 100644
+--- a/src/cap_harness/cli.py
++++ b/src/cap_harness/cli.py
+@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
+     run = subparsers.add_parser("run", help="execute and record one Code-as-Policy episode")
+     run.add_argument(
+         "--benchmark",
+-        choices=("behavior", "libero-pro", "robosuite", "yam_real"),
++        choices=("behavior", "libero-pro", "robosuite", "so101", "yam_real"),
+         default="libero-pro",
+     )
+     run.add_argument("--suite", required=True)
+diff --git a/src/cap_harness/contracts.py b/src/cap_harness/contracts.py
+index 06d454d..90c9678 100644
+--- a/src/cap_harness/contracts.py
++++ b/src/cap_harness/contracts.py
+@@ -17,6 +17,7 @@ JOINT_DIMENSIONS: Mapping[str, int] = MappingProxyType(
+         "behavior": 7,
+         "libero": 7,
+         "robosuite": 7,
++        "so101": 5,
+         "yam_real": 6,
+     }
+ )
+@@ -990,8 +991,8 @@ class MotionStrategy:
+         ik_solver = _non_empty_string(self.ik_solver, "ik_solver")
+         trajectory_planner = _non_empty_string(self.trajectory_planner, "trajectory_planner")
+         pose_planner = _non_empty_string(self.pose_planner, "pose_planner")
+-        if ik_solver not in {"pyroki", "curobo", "mink"}:
+-            raise ValueError("ik_solver must be 'pyroki', 'curobo', or 'mink'")
++        if ik_solver not in {"pyroki", "curobo", "mink", "so101"}:
++            raise ValueError("ik_solver must be 'pyroki', 'curobo', 'mink', or 'so101'")
+         if trajectory_planner not in {"interpolation", "curobo"}:
+             raise ValueError("trajectory_planner must be 'interpolation' or 'curobo'")
+         if pose_planner not in {"composed", "curobo-integrated"}:
+diff --git a/src/cap_harness/registry.py b/src/cap_harness/registry.py
+index 61195fd..4919491 100644
+--- a/src/cap_harness/registry.py
++++ b/src/cap_harness/registry.py
+@@ -75,11 +75,17 @@ YAM_REAL_PUBLIC_TOOL_NAMES = frozenset(
+     {"yam_real.get_task_metadata", "yam_real.get_controller_metadata"}
+ )
+ 
++SO101_PUBLIC_TOOL_NAMES = frozenset(
++    {"so101.get_task_metadata", "so101.get_controller_metadata", "so101.grasp_pose", "so101.look"}
++)
++"""SO-101 twin metadata plus the 5-DoF pose builder and the camera-clearing posture."""
++
+ _APPROVED_EMBODIMENT_PREFIXES = (
+     "behavior.",
+     "yam_real.",
+     "libero.",
+     "robosuite.",
++    "so101.",
+ )
+ 
+ _NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+diff --git a/src/cap_harness/run.py b/src/cap_harness/run.py
+index 58276b1..fd15c63 100644
+--- a/src/cap_harness/run.py
++++ b/src/cap_harness/run.py
+@@ -83,8 +83,8 @@ def run_program(
+     allow_motion: bool = False,
+ ) -> RunOutcome:
+     """Run an episode, using its task horizon when max_steps is not supplied."""
+-    if benchmark not in {"behavior", "libero-pro", "robosuite", "yam_real"}:
+-        raise ValueError("benchmark must be behavior, libero-pro, robosuite, or yam_real")
++    if benchmark not in {"behavior", "libero-pro", "robosuite", "so101", "yam_real"}:
++        raise ValueError("benchmark must be behavior, libero-pro, robosuite, so101, or yam_real")
+     if init_mode not in {"saved", "seeded"}:
+         raise ValueError("init_mode must be 'saved' or 'seeded'")
+     if init_mode != "saved" and benchmark != "libero-pro":
+@@ -113,6 +113,16 @@ def run_program(
+         metadata = registry.resolve(suite, task_id)
+         adapter_type = BehaviorAdapter
+         extension_allowlist = BEHAVIOR_PUBLIC_TOOL_NAMES
++    elif benchmark == "so101":
++        # SO-101 twin (harness-adapter-so101s): 5-DoF arms, RGB-only cameras.
++        from so101_adapter.integrations.aspire import So101AspireAdapter, So101TaskRegistry
++
++        from .registry import SO101_PUBLIC_TOOL_NAMES
++
++        registry = So101TaskRegistry()
++        metadata = registry.resolve(suite, task_id)
++        adapter_type = So101AspireAdapter
++        extension_allowlist = SO101_PUBLIC_TOOL_NAMES
+     elif benchmark == "yam_real":
+         from .registry import YAM_REAL_PUBLIC_TOOL_NAMES
+         from .yam_real.adapter import YamRealAdapter
+@@ -144,6 +154,14 @@ def run_program(
+             "trajectory_planning": ("interpolation", "curobo"),
+             "pose_planning": ("curobo-integrated",),
+         }
++    elif benchmark == "so101":
++        provider_capabilities = {
++            "segmentation": os.environ.get("CAP_HARNESS_SO101_SEGMENTATION", "color"),
++            "grasping": ("so101-top-down",),
++            "ik": ("so101",),
++            "trajectory_planning": ("interpolation",),
++            "pose_planning": ("composed",),
++        }
+     else:
+         provider_capabilities = {
+             "segmentation": "sam3",
+@@ -298,7 +316,13 @@ def run_program(
+             "sam3",
+         )
+         contact_graspnet = TracedProvider(ContactGraspNetProvider(), recorder, "contact_graspnet")
+-        if benchmark == "behavior":
++        if benchmark == "so101":
++            from so101_adapter.integrations.aspire import build_cap_api
++
++            api = build_cap_api(
++                adapter, recorder=recorder, trace=lambda p, n: TracedProvider(p, recorder, n)
++            )
++        elif benchmark == "behavior":
+             from .contracts import MotionStrategy
+ 
+             planner = TracedProvider(adapter.planner(), recorder, "curobo")  # type: ignore[attr-defined]

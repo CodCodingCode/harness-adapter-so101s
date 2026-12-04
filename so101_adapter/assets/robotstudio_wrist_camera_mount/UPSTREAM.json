@@ -1,0 +1,37 @@
+{
+  "repository": "https://github.com/TheRobotStudio/SO-ARM100",
+  "path": "Simulation/SO101/assets",
+  "commit": "a758567c3978dfeefe282ede0500085a48fe8f78",
+  "license": "Apache-2.0",
+  "files": {
+    "wrist_camera_mount_so101_v1.stl": {
+      "git_blob": "1b41b25f5bdd6b905eaadf1a14b11d5b253129af",
+      "units": "millimetres"
+    },
+    "wrist_camera_so101_v1.stl": {
+      "git_blob": "335b2a832572fa3d2075914eef57c47b2f9803b7",
+      "units": "metres"
+    }
+  },
+  "verified": "2026-11-20: git blob hashes equal the upstream files at this commit (GitHub contents API)",
+  "what": "The SO-101 follower's 32x32 mm UVC wrist camera mount (hex-nut recess) and the 32x32x33 mm UVC camera module it holds. The rig's cameras are InnoMaker U20CAM-1080P-S1 modules, also 32x32x32 mm.",
+  "poses_from": "Simulation/SO101/so101_new_calib_camera.xml (git blob bbaf408e6eb55dea8d5883c56489cd0378c149cf), in the gripper body frame",
+  "poses": {
+    "wrist_camera_mount": {
+      "parent": "gripper",
+      "pos": [-0.015, 0.024, -0.0315],
+      "quat_wxyz": [
+        0.4997981226682881, -0.5001999599912927, 0.4998017973423795,
+        -0.5001999599912927
+      ]
+    },
+    "wrist_camera": {
+      "parent": "wrist_camera_mount",
+      "pos": [-0.04941, -0.03813, 0.0175],
+      "quat_wxyz": [
+        0.37978693649389456, -0.5964584309361936, -0.37978833153177,
+        -0.596456240026065
+      ]
+    }
+  }
+}

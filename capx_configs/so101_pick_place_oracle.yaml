@@ -1,0 +1,18 @@
+# CaP-X oracle run on the SO-101 twin (no LLM): runs So101PickPlaceCodeEnv.oracle_code.
+# Usage (from harness/CaP-X, with harness-adapter-so101s installed in the same environment):
+#   python -m capx.envs.launch --config-path ../harness-adapter-so101s/capx_configs/so101_pick_place_oracle.yaml
+
+env:
+  _target_: so101_adapter.integrations.capx.So101PickPlaceCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level: so101_twin_pick_place
+    privileged: false
+    apis:
+      - So101Api
+
+record_video: true
+output_dir: ./outputs/so101_twin_pick_place_oracle
+trials: 5
+num_workers: 1
+use_oracle_code: true

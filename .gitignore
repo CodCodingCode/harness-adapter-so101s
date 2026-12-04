@@ -1,0 +1,43 @@
+# secrets
+.env
+.env.*
+*.key
+
+# virtual environments (.venv, .venv-capx, .venv-sam3, .venv-vision, ...)
+.venv*/
+venv/
+
+# Python build / cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# run outputs, logs, media
+runs/
+outputs/
+*.log
+videos/*.mp4
+*.mp4
+
+# model weights / checkpoints
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# rig-specific: station files, laptop/tunnel scripts (contain hostnames and Windows paths)
+station/from_laptop/
+station/deploy*/
+scripts/laptop_start.py
+scripts/mac_tunnels.sh
+
+# editor / OS
+.DS_Store
+.vscode/
+.idea/

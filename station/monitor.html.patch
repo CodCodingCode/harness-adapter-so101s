@@ -1,0 +1,103 @@
+--- from_laptop/monitor.html	2026-11-10 18:03:55
++++ deploy/monitor.html	2026-12-01 23:05:45
+@@ -126,6 +126,23 @@
+         color: var(--fg);
+         font: inherit;
+       }
++      .ctl select {
++        padding: 7px 8px;
++        border: 1px solid var(--line);
++        border-radius: 8px;
++        background: var(--bg);
++        color: var(--fg);
++        font: inherit;
++      }
++      .ctl .hint {
++        flex-basis: 100%;
++        color: var(--muted);
++        font-size: 12px;
++      }
++      .ctl .hint.hide,
++      .ctl select.hide {
++        display: none;
++      }
+       .ctl input[type="number"] {
+         width: 70px;
+         padding: 7px 8px;
+@@ -428,6 +445,17 @@
+ 
+     <section class="panel ctl">
+       <div class="fields">
++        <select id="policy" aria-label="Policy">
++          <option value="dream" selected>Dream-1</option>
++          <option value="aspire">ASPIRE · Claude</option>
++          <option value="capx">CaP-X · Claude</option>
++          <option value="async-harness">Async-based · Claude</option>
++        </select>
++        <select id="model" aria-label="Claude model" class="hide">
++          <option value="claude-sonnet-5-5" selected>Sonnet 5.5</option>
++          <option value="claude-opus-5-5">Opus 5.5</option>
++          <option value="claude-haiku-5-5">Haiku 5.5</option>
++        </select>
+         <input
+           type="text"
+           id="task"
+@@ -446,6 +474,11 @@
+           ><input type="checkbox" id="confirm" /> Workspace clear, hand on the
+           e-stop</label
+         >
++        <span class="hint hide" id="phint"
++          >ASPIRE / CaP-X: Claude controls both arms step by step from the live cameras, for any task you type.
++          Dry run = the motions are drawn, nothing moves. Live = the arms move (tick the e-stop box; Esc or Stop
++          ends it). Needs the bridge on the Mac: <code>scripts/start_bridge.sh</code> (harness-adapter-so101s).</span
++        >
+       </div>
+       <div class="big">
+         <button class="btn go" id="start">Start</button>
+@@ -534,6 +567,7 @@
+         lastState = null;
+ 
+       // ---------- run control
++      const policy = () => $("#policy").value;
+       function setMode(m) {
+         mode = m;
+         $("#m-dry").classList.toggle("on", m === "dry");
+@@ -544,6 +578,14 @@
+       $("#m-dry").onclick = () => setMode("dry");
+       $("#m-live").onclick = () => setMode("live");
+       setMode("dry");
++      $("#policy").onchange = () => {
++        const ext = policy() !== "dream";
++        $("#rerr").textContent = "";
++        $("#phint").classList.toggle("hide", !ext);
++        $("#model").classList.toggle("hide", !ext);
++        $("#task").setAttribute("aria-label", ext ? "Task for Claude" : "Task for Dream-1");
++        if (ext && +$("#dur").value < 240) $("#dur").value = 300;
++      };
+       async function post(path, body) {
+         const r = await fetch(path, {
+           method: "POST",
+@@ -560,6 +602,23 @@
+       $("#start").onclick = async () => {
+         $("#rerr").textContent = "";
+         $("#start").disabled = true;
++        if (policy() !== "dream") {
++          // The planner bridge on the Mac answers runs tagged with its policy; the id keeps runs apart.
++          await post("/api/run/start", {
++            // [aspire|capx:<model>:both] -> the adapter bridge; [async-harness:<model>] -> Async-based's real-ui
++            task:
++              policy() === "async-harness"
++                ? `[async-harness:${$("#model").value}] ${Date.now()} ${$("#task").value}`
++                : `[${policy()}:${$("#model").value}:both] ${Date.now()} ${$("#task").value}`,
++            mode,
++            confirmed: $("#confirm").checked,
++            duration_s: Math.min(300, Math.max(+$("#dur").value, 240)),
++            arms: "both",
++            source: "external",
++            loop: "pause",
++          });
++          return;
++        }
+         await post("/api/run/start", {
+           task: $("#task").value,
+           mode,

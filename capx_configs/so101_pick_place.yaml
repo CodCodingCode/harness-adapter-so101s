@@ -1,0 +1,19 @@
+# CaP-X on the SO-101 twin: 5-DoF, RGB-only. No model servers needed (no SAM3 / GraspNet / pyroki).
+# Usage (from harness/CaP-X, with harness-adapter-so101s installed in the same environment):
+#   python -m capx.envs.launch --config-path ../harness-adapter-so101s/capx_configs/so101_pick_place.yaml \
+#       --model <model> --server-url <openai-compatible endpoint>
+# Every trial is one LLM call (more with multi-turn): check the cost before raising `trials`.
+
+env:
+  _target_: so101_adapter.integrations.capx.So101PickPlaceCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level: so101_twin_pick_place
+    privileged: false
+    apis:
+      - So101Api
+
+record_video: true
+output_dir: ./outputs/so101_twin_pick_place
+trials: 5
+num_workers: 1

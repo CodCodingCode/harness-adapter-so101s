@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "so101-harness-adapter"
+version = "0.1.0"
+description = "One SO-101 backend (calibrated MuJoCo twin, 5-DoF kinematics, RGB-only perception) for ASPIRE, CaP-X and the Async-based runner."
+requires-python = ">=3.10"
+# The twin itself (robots/sim/so101_sim) is not a package; twin.py puts it on sys.path.
+# These are its runtime dependencies plus ours.
+dependencies = [
+  "numpy>=1.26",
+  "mujoco>=3.3",
+  "gymnasium>=0.29",
+  "opencv-python-headless>=4.8,<5",   # so101_sim uses cv2.undistortPointsIter (gone in 5.x)
+  "pillow>=10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["so101_adapter*"]
+
+[tool.setuptools.package-data]
+so101_adapter = ["assets/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
