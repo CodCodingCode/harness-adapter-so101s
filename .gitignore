@@ -21,7 +21,6 @@ dist/
 runs/
 outputs/
 *.log
-videos/*.mp4
 *.mp4
 
 # model weights / checkpoints
@@ -31,13 +30,14 @@ videos/*.mp4
 *.safetensors
 *.onnx
 
-# rig-specific: station files, laptop/tunnel scripts (contain hostnames and Windows paths)
+# rig-specific: files copied from / staged for the station (hostnames, Windows paths). Machine settings go in .env.
 station/from_laptop/
 station/deploy*/
-scripts/laptop_start.py
-scripts/mac_tunnels.sh
 
 # editor / OS
 .DS_Store
 .vscode/
 .idea/
+
+# run-generated skill proposals (each live run writes one; promote the good ones by hand)
+so101_adapter/realrun/skills/proposed/

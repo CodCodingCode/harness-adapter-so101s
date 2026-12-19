@@ -3,9 +3,9 @@
 No CaP-X file is edited. Importing this module registers:
   - low-level env  ``so101_twin_pick_place`` (CaP-X BaseEnv over So101Twin)
   - API            ``So101Api`` (5-DoF, RGB-only; its docstrings become the LLM's API prompt)
-and defines the task class ``So101PickPlaceCodeEnv``. Configs: harness-adapter-so101s/capx_configs/.
+and defines the task class ``So101PickPlaceCodeEnv``. Configs: harness-adapter-so101s/so101_adapter/integrations/capx_configs/.
 
-    python -m capx.envs.launch --config-path capx_configs/so101_pick_place_oracle.yaml
+    python -m capx.envs.launch --config-path <this repo>/so101_adapter/integrations/capx_configs/so101_pick_place_oracle.yaml
 
 The Franka APIs are not reused on purpose: they need depth (Contact-GraspNet, point clouds), seven joints
 and full 6-DoF IK. ``So101Api`` is a thin CaP-X face on the harness-neutral Toolkit (so101_adapter.tools), so

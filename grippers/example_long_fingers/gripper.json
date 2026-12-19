@@ -1,0 +1,16 @@
+{
+  "name": "example_long_fingers",
+  "description": "Example: the stock jaws with 15 mm fingertip extensions (pads made by make_stls.py).",
+  "builder": "stl",
+  "units": "mm",
+  "parts": [
+    {"name": "fixed_body", "on": "fixed", "mesh": "stock:fixed", "units": "m", "finger": true, "hulls": 6,
+     "rgba": [1.0, 0.82, 0.12, 1.0]},
+    {"name": "moving_body", "on": "moving", "mesh": "stock:moving", "units": "m", "finger": true, "hulls": 4,
+     "rgba": [1.0, 0.82, 0.12, 1.0]},
+    {"name": "fixed_pad", "on": "fixed", "mesh": "fixed_pad.stl", "frame": "body", "collision": "hull",
+     "friction": 0.8},
+    {"name": "moving_pad", "on": "moving", "mesh": "moving_pad.stl", "frame": "body", "collision": "hull",
+     "friction": 0.8}
+  ]
+}

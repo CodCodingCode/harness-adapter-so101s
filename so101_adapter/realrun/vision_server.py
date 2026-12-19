@@ -9,7 +9,7 @@ POST /depth     npz: n, rgb_i (H,W,3 uint8), K_i (3,3), pose_i (4,4 world_from_c
                 -> npz: depth_i (H,W float32, camera-z metres, NaN unknown), table_i (rms of the table fit)
 POST /graspnet  npz: scene (N,3), target (M,3), view_pose (4,4) -> npz: G (K,4,4), S (K,), W (K,)
 GET  /health    -> {"ok": true, "loaded": [...]}
-The recipe is the one measured in scripts/grasp_compare.py (posed DA3, table fit excluding the robot's pixels).
+The recipe is the one measured in benchmarks/grasp_compare.py (posed DA3, table fit excluding the robot's pixels).
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def depth(npz) -> dict:
 
 
 def graspnet(npz) -> dict:
-    # no voxel thinning: the measured recipe (scripts/grasp_compare.py) feeds the clouds as they are; 3 mm voxels
+    # no voxel thinning: the measured recipe (benchmarks/grasp_compare.py) feeds the clouds as they are; 3 mm voxels
     # left Contact-GraspNet with no grasps at all on a 3 cm cube (12-03)
     G, S, _, W = _net().predict(npz["scene"], npz["target"], npz["view_pose"], voxel_m=0.0, passes=3)
     return {"G": np.asarray(G, float), "S": np.asarray(S, float), "W": np.asarray(W, float)}

@@ -28,7 +28,8 @@ from ._sim_path import import_so101_sim
 from .kinematics import ARM_JOINTS, ArmKinematics, IKResult, Pose5D
 from .perception import CameraModel
 from .tasks import TASKS, TaskSpec
-from .finray_gripper import real_grippers, rest_opening
+from .grippers import active as _active_gripper
+from .grippers.twin_build import installed as real_grippers
 from .wrist_mount import real_wrist_mounts
 
 ARMS = ("left", "right")
@@ -87,7 +88,7 @@ class So101Twin:
             env_cls = _WithProps
         # RobotEnv builds the calibrated model and resets the task layout; we step physics ourselves.
         # The real rig's hardware, so contact and IK collision checks see it: the Fin-Ray grippers (right arm mirrored,
-        # finray_gripper.py) and the wrist camera bracket + module (wrist_mount.py).
+        # so101_adapter.grippers: the active profile) and the wrist camera bracket + module (wrist_mount.py).
         with real_grippers(), real_wrist_mounts():
             self.env = env_cls(task=self.task.sim_task, control_mode="joint", control_hz=control_hz,
                                camera_rig=camera_rig, episode_seconds=3600.0)
@@ -131,8 +132,8 @@ class So101Twin:
         self._integral = {arm: np.zeros(5) for arm in ARMS}
         self._kp = {arm: self.model.actuator_gainprm[self._act[arm], 0].copy() for arm in ARMS}
         # Where an idle gripper rests (reset, scene setup): fully open, except a mirror-build Fin-Ray gripper, whose
-        # moving jaw swings toward its own arm and meets the shoulder past ~35 % open at home (finray_gripper.py).
-        self.rest_opening = {arm: rest_opening(arm) for arm in ARMS}
+        # moving jaw swings toward its own arm and meets the shoulder past ~35 % open at home (the profile's rest_opening).
+        self.rest_opening = {arm: _active_gripper().rest_opening(arm) for arm in ARMS}
         self._grip_targets = dict(self.rest_opening)
         self.ticks = 0
         self._success_ticks = 0

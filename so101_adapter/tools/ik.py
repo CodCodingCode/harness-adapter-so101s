@@ -13,6 +13,7 @@ refused with the reason, because the arm has no joint for it.
 from __future__ import annotations
 
 import os
+import threading
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -46,14 +47,34 @@ class DlsIK:
 class PyrokiIK:
     name = "pyroki"
 
-    def __init__(self, model, *, require_clear_path: bool = True):
+    def __init__(self, model, *, require_clear_path: bool = True, warmup: bool = True):
         from ..pyroki_ik import So101PyrokiPair
 
         self.pair = So101PyrokiPair(model)
         self.require_clear_path = require_clear_path
         self.extra_obstacles: tuple = ()          # PyRoki CollGeoms (e.g. a heightmap from depth)
+        # JAX compiles the collision check and the solver on their first call (seconds, on the first move). Do it
+        # now, on a background thread, while the run is still starting; solve() waits for it if it is not done.
+        self.warmup_error: str | None = None
+        self._warm: threading.Thread | None = None
+        if warmup:
+            self._warm = threading.Thread(target=self._warmup, daemon=True, name="pyroki-warmup")
+            self._warm.start()
+
+    def _warmup(self) -> None:
+        try:
+            self.pair.warmup()
+        except Exception as e:                    # never fatal: the first solve compiles instead, as before
+            self.warmup_error = f"{type(e).__name__}: {e}"
+
+    def wait_warm(self, timeout: float | None = None) -> None:
+        if self._warm is not None:
+            self._warm.join(timeout)
+            if not self._warm.is_alive():
+                self._warm = None
 
     def solve(self, robot, arm, target, *, q_init=None, exact_yaw=False) -> IKResult:
+        self.wait_warm()
         joints = {a: robot.joints(a) for a in robot.arms}
         if q_init is not None:
             joints[arm] = np.asarray(q_init, float)

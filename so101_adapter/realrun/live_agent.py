@@ -11,6 +11,7 @@ Robot API (both frameworks):
   move_tool(arm, x, y, z, pitch_deg, yaw_deg)  5-DoF target, straight line, checked, executed
   gripper(arm, opening)                    -> 0 closed .. 1 open
   home(arm) / done(summary)
+  preview_move(arm, x, y, z, ..., opening) -> move_tool planned and checked, NOT run: clearances + ghost hand image
 Safety before every row is sent: 5-DoF IK within the real joint ranges, tool z >= 5 mm, joints <= 30 deg/s, and the
 station's own model (rigmodel) keeps >= 15 mm from the other arm and stays out of the table. The station adds its
 own IK, speed cap, deadman, Esc/Stop and torque-off.
@@ -48,6 +49,11 @@ DT = 0.05                       # station rows: 20 Hz
 # (5-deg steps, 90 .. 0) and uses the first that passes every check (12-03 18:04: a towel fold refused 16 of 32
 # moves that pitch ~50 reached; before, only pitch 90 fell back, and only to 75/60/45).
 PITCH_STEP_DEG = 5.0
+MAX_SEQUENCE_STEPS = 12
+# After a motion the measured tool point is compared with the commanded one (both through the station's own arm model).
+# 2026-12-04 16:20: the station's IK found rows unreachable and silently HELD the arm, while every reply said "done"
+# and Claude planned on from where it thought the arm was. A miss past REACH_FAIL_M is reported as not reached.
+REACH_NOTE_M, REACH_FAIL_M = 0.012, 0.030     # move_sequence: motions planned + checked together, then run back to back
 AUTO_TILT_PITCHES = (75.0, 60.0, 45.0)      # kept for callers/tests that import it
 MIN_TOOL_Z = 0.004          # tool point >= 4 mm (the station's TCP sits ~1.5 mm lower); the table check does the rest
 # Arm to arm: the arms may come close and even touch, but never hit each other fast. Within SLOW_ZONE_M of each other
@@ -55,7 +61,7 @@ MIN_TOOL_Z = 0.004          # tool point >= 4 mm (the station's TCP sits ~1.5 mm
 # at SLOW_ZONE_M. Only pushing one into the other is refused: the model's convex-hull shapes are slightly bigger than
 # the real parts, so an overlap up to PENETRATION_TOL_M in the model counts as touching.
 SLOW_ZONE_M, CONTACT_SPEED_M_S, FREE_SPEED_M_S, PENETRATION_TOL_M = 0.04, 0.01, 0.15, 0.003
-# Table margins on the station's collision model with the Fin-Ray jaws (finray.py: the blades' hulls replace the stock
+# Table margins on the station's collision model with the active gripper's jaws (gripper.py: the blades' hulls replace the stock
 # jaws; the blade ends sit ~6.3 mm below the tool point, as the stock tips did), fingers and the rest of the hand
 # checked separately.
 # 12-03 18:10, loosened (they refused closing the gripper on a towel at 1.2 mm, and tilted grasps "0.3 mm into the
@@ -68,7 +74,7 @@ MIN_FINGERS_TABLE_M, MIN_HAND_TABLE_M = -math.inf, 0.004
 MIN_FINGERS_TABLE_GRIP_M = -math.inf
 # A goal slightly beyond reach goes to the closest reachable point instead of being refused (result says how short).
 REACH_SHORT_OK_M = 0.02
-# plan_grasp: the wrist scan of scripts/grasp_eval.py (hover offsets around the object, centre last) and the vision
+# plan_grasp: the wrist scan of benchmarks/grasp_eval.py (hover offsets around the object, centre last) and the vision
 # server (Depth Anything 3 + Contact-GraspNet in .venv-vision, so101_adapter/realrun/vision_server.py).
 GRASP_SCAN_OFFSETS = ((0.03, 0.0), (0.0, 0.03), (-0.03, 0.0), (0.0, -0.03), (0.0, 0.0))
 GRASP_SCAN_HEIGHT_M = 0.085     # Fin-Ray hands: fingers-down tops out at ~9 cm (12-03)
@@ -114,6 +120,35 @@ class RunAborted(RuntimeError):
     pass
 
 
+# After a motion, images must come from after it. This used to be a fixed sleep (0.3-0.5 s). Now: wait until each
+# camera has delivered FRESH_FRAMES new frames since the motion finished (the first may have been exposed or in
+# flight while the arm was still moving), and at least a short floor for the servos to settle; the old sleep is the
+# cap, so it is never slower than before. Frames are compared by identity, not timestamp: the station's grabber
+# stamps time.monotonic(), the twin's and the tests' time.time().
+FRESH_FRAMES = 2
+FRESH_FLOOR_S = 0.1
+
+
+def wait_fresh_frames(grabber, cams=None, *, cap_s: float = 0.3, floor_s: float = FRESH_FLOOR_S,
+                      frames: int = FRESH_FRAMES) -> float:
+    """Block until every camera in ``cams`` (default: all the grabber has) shows ``frames`` new frames and
+    ``floor_s`` has passed, or ``cap_s`` has passed. Returns the seconds waited."""
+    t0 = time.monotonic()
+    latest = grabber.latest
+    cams = [c for c in (cams or list(latest)) if c in latest]
+    last = {c: latest.get(c) for c in cams}
+    seen = dict.fromkeys(cams, 0)
+    while True:
+        for c in cams:
+            item = latest.get(c)
+            if item is not last[c]:
+                last[c], seen[c] = item, seen[c] + 1
+        waited = time.monotonic() - t0
+        if waited >= cap_s or (waited >= floor_s and all(n >= frames for n in seen.values())):
+            return waited
+        time.sleep(0.01)
+
+
 SAM3_URL = os.environ.get("SO101_SAM3_URL", "http://127.0.0.1:8115")   # realrun/sam3_server.py (.venv-sam3)
 _SAM3 = None
 
@@ -147,6 +182,20 @@ def _vision_call(path: str, arrays: dict) -> dict:
     return {k: z[k] for k in z.files}
 
 
+def _solve_default(kin, name: str, fallback):
+    """A default of kin.solve's keyword (its IK tolerance), read from the solver itself."""
+    import inspect
+
+    key = (type(kin), name)
+    if key not in _SOLVE_DEFAULTS:
+        p = inspect.signature(type(kin).solve).parameters.get(name)
+        _SOLVE_DEFAULTS[key] = fallback if p is None or p.default is inspect.Parameter.empty else p.default
+    return _SOLVE_DEFAULTS[key]
+
+
+_SOLVE_DEFAULTS: dict = {}
+
+
 class RealExecutor:
     """Commanded state of both arms + the queue of rows the station has not executed yet."""
 
@@ -162,9 +211,9 @@ class RealExecutor:
         self.rig, self.grabber, self.max_deg_s, self.enabled = rig, grabber, max_deg_s, tuple(enabled)
         self._rot6 = rot6
         self.twin = So101Twin("pick_place")            # kinematics + calibrated camera models (shared with station)
-        from .finray import twin_tool_offset
+        from .gripper import twin_tool_offset
 
-        for s in SIDES:      # the real arms carry Fin-Ray blades: IK point keeps its relation to the fixed jaw and tips
+        for s in SIDES:      # IK point: the active gripper profile's twin tool point
             self.twin.kinematics[s].tool_offset = twin_tool_offset(self.twin, s)
         self.q = {s: np.asarray((start_q or {}).get(s, HOME_Q), float).copy() for s in SIDES}
         self.start_deg = {s: tuple(float(v) for v in (start_deg or START_Q_DEG)[s][:5]) for s in SIDES}
@@ -175,6 +224,11 @@ class RealExecutor:
             m.jnt_range[m.joint(f"{s}_wrist_roll").id] = np.radians((min(lo, r0 - 0.5), max(hi, r0 + 0.5)))
         self.camera_out_roll = {s: math.radians(CAMERA_OUT_ROLL_DEG[s]) for s in SIDES}
         self.g = {s: float(np.clip((start_grip or {}).get(s, 1.0), 0.0, 1.0)) for s in SIDES}
+        # Grasp-source experiment (task prefix "#pg", bridge._start): when set, a gripper close is refused unless the
+        # arm's tool point is at a grasp the latest plan_grasp returned for that arm (GRASP_GATE_M).
+        self.require_plan_grasp = False
+        self.planned_grasps: dict[str, list[dict]] = {s: [] for s in SIDES}
+        self.grasp_gate_log: list[dict] = []
         if hasattr(self.rig, "set_box"):               # older station model: park its default box (any task)
             self.rig.set_box((5.0, 5.0, 0.0), 0.0)
         elif hasattr(self.rig, "hide_objects"):        # current one: object slots start hidden
@@ -510,6 +564,7 @@ class RealExecutor:
                     return (f"REFUSED {what}: the {a} hand would go {far:.3f} m from its base along one axis; the "
                             f"station accepts at most {STATION_POSE_LIMIT_M} m (out of reach for this station). "
                             f"Nothing moved.")
+        q_before = {a: self.q[a].copy() for a in arms}
         target = self._enqueue(rows)
         for a in arms:
             self.q[a] = rows[-1][0][a].copy()
@@ -519,7 +574,32 @@ class RealExecutor:
         if self.pipeline:
             return f"queued: {what} ({len(rows) * DT:.1f} s)"
         self._wait(target)
-        return f"done: {what} ({len(rows) * DT:.1f} s)"
+        return f"done: {what} ({len(rows) * DT:.1f} s)" + self._reach_note(q_before)
+
+    def _reach_note(self, q_before: dict) -> str:
+        """"" if every arm that moved is where it was sent, else a note for the model. Waits for a station reading
+        taken after the motion ran; compares measured and commanded through the station's model (no twin offset)."""
+        moved = [a for a, q in q_before.items() if np.max(np.abs(np.asarray(self.q[a]) - q)) > 1e-4]
+        if not moved:
+            return ""
+        meas = self.fresh_measurement(timeout=3.0)
+        notes = []
+        for a in moved:
+            m = meas.get(a)
+            if not m or m.get("xyz_base") is None:
+                continue
+            got = np.asarray(self.rig.to_world(a, m["xyz_base"]), float)
+            want = np.asarray(self.rig.to_world(a, self.rig.fk(a, self.q[a])[0]), float)
+            err = float(np.linalg.norm(got - want))
+            if err > REACH_FAIL_M:
+                notes.append(f"BUT the {a} arm did NOT get there: the station measures its tool point at "
+                             f"{np.round(got, 3).tolist()}, {err * 1000:.0f} mm from the target. The station holds the arm "
+                             f"when its own IK cannot reach a pose, or something blocks or drags the arm: plan the next "
+                             f"move from the measured position, not the target")
+            elif err > REACH_NOTE_M:
+                notes.append(f"the {a} arm stopped {err * 1000:.0f} mm from the target (measured "
+                             f"{np.round(got, 3).tolist()})")
+        return ("; " + "; ".join(notes)) if notes else ""
 
     def drain(self, timeout: float = 120.0) -> None:
         """Wait until every queued motion has run (before looking at the world)."""
@@ -545,7 +625,7 @@ class RealExecutor:
 
         if self.pipeline:
             self.drain()
-            time.sleep(0.3)                          # let a fresh frame arrive after the last motion
+            wait_fresh_frames(self.grabber, CAMS, cap_s=0.3)   # frames from after the last motion
         out = {}
         for cam in CAMS:
             item = self.grabber.latest.get(cam)
@@ -631,15 +711,18 @@ class RealExecutor:
                 best = (d, np.asarray(m.mask, bool))
         return None if best is None else best[1]
 
-    def localize_object(self, description: str, camera: str = "overhead", height_m: float = 0.01) -> dict:
+    def localize_object(self, description: str, camera: str = "overhead", height_m: float = 0.01,
+                        rgb: np.ndarray | None = None) -> dict:
         """SAM3 finds `description` in one camera's current image; each mask (best first, at most 3) is projected
         onto the plane z = height_m: centre, footprint size on that plane, pixel box. SAM3 returns masks even for
-        things that are not there, so the overlay image (run_tool) is what says whether it found the right thing."""
+        things that are not there, so the overlay image (run_tool) is what says whether it found the right thing.
+        ``rgb``: that camera's image already taken (look(find=...): the same frame Claude is shown), else a fresh one."""
         if camera not in CAMS:
             raise ValueError(f"camera must be one of {list(CAMS)}")
-        if self.pipeline:
-            self.drain()
-        rgb = self.frames().get(camera)
+        if rgb is None:
+            if self.pipeline:
+                self.drain()
+            rgb = self.frames().get(camera)
         if rgb is None:
             raise ValueError(f"no frame from camera {camera!r}")
         cam = self._camera(camera)
@@ -691,16 +774,28 @@ class RealExecutor:
         t0 = time.time()
         views, drops, objs, skipped = [], [], [], []
         cam = f"{arm}_wrist"
-        for dx, dy in GRASP_SCAN_OFFSETS:                     # centre last: the arm ends right above the object
-            out = self._move_tool(arm, xy[0] + dx, xy[1] + dy, GRASP_SCAN_HEIGHT_M, 90.0, None)
-            if str(out).startswith("REFUSED"):                 # tilt the camera there instead (still a posed view)
-                out = self._move_tool_any_pitch(arm, xy[0] + dx, xy[1] + dy, GRASP_SCAN_HEIGHT_M, 75.0, None)
-            if str(out).startswith("REFUSED"):
-                skipped.append([round(dx, 3), round(dy, 3)])
-                continue
+        # Pipelined scan (same hovers, same plans, same images): each hover is planned while the arm is still moving
+        # to the previous one (planning starts from the commanded end of that move, exactly as before), and its rows
+        # are queued only after the previous hover's image is taken. SAM3 runs on a worker thread, overlapping the
+        # next motion (and the last one overlaps the depth call).
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plan_grasp_sam3") if description else None
+        pending: list = []                                     # the hover whose image is still to be taken
+
+        def take_view() -> None:
+            """Wait for the queued hover to finish, then take its image (called before any new rows are queued)."""
+            if not pending:
+                return
+            pending.clear()
             self.drain()
-            time.sleep(0.4)                                    # a frame taken after the arm settled
-            rgb = self.frames().get(cam)
+            # a frame taken after the arm settled (a posed view: it is placed by the commanded joints)
+            wait_fresh_frames(self.grabber, (cam,), cap_s=0.4, floor_s=0.2)
+            pipeline, self.pipeline = self.pipeline, False     # drained already: no second drain + wait in frames()
+            try:
+                rgb = self.frames().get(cam)
+            finally:
+                self.pipeline = pipeline
             if rgb is None:
                 raise ValueError(f"no image from {cam}")
             model = self._camera(cam)                          # the camera posed at the commanded joints
@@ -709,18 +804,51 @@ class RealExecutor:
             views.append(v)
             drops.append(D.self_mask(self.twin.model, self.twin.data, v))
             if description:
-                objs.append(self._sam3_mask_near(v, description, xy))
+                objs.append(pool.submit(self._sam3_mask_near, v, description, xy))
             else:
                 ms = segment_color(v.rgb, color) if color else []
                 objs.append(ms[0] if ms else None)
+
+        enqueue = self._enqueue
+
+        def enqueue_after_view(rows):
+            take_view()
+            return enqueue(rows)
+
+        pipeline, self.pipeline = self.pipeline, True
+        self._enqueue = enqueue_after_view                     # instance attribute: only this scan's motions
+        try:
+            for dx, dy in GRASP_SCAN_OFFSETS:                 # centre last: the arm ends right above the object
+                out = self._move_tool(arm, xy[0] + dx, xy[1] + dy, GRASP_SCAN_HEIGHT_M, 90.0, None)
+                if str(out).startswith("REFUSED"):             # tilt the camera there instead (still a posed view)
+                    out = self._move_tool_any_pitch(arm, xy[0] + dx, xy[1] + dy, GRASP_SCAN_HEIGHT_M, 75.0, None)
+                if str(out).startswith("REFUSED"):
+                    skipped.append([round(dx, 3), round(dy, 3)])
+                    continue
+                pending.append((dx, dy))
+            take_view()
+        except BaseException:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        finally:
+            del self._enqueue
+            self.pipeline = pipeline
         if len(views) < 2:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
             raise ValueError(f"wrist scan: the {arm} arm could hover at only {len(views)} of 5 points above "
                              f"{np.round(xy, 3).tolist()} (too far, or blocked): try the other arm or move closer")
         t_scan = time.time() - t0
         payload = {"n": np.int32(len(views))}
         for i, (v, m) in enumerate(zip(views, drops)):
             payload.update({f"rgb_{i}": v.rgb, f"K_{i}": v.K, f"pose_{i}": v.world_from_camera, f"exclude_{i}": m})
-        dep = _vision_call("/depth", payload)
+        try:
+            dep = _vision_call("/depth", payload)
+        finally:
+            if pool is not None:
+                objs = [f.result() for f in objs]              # SAM3 errors surface here, as they did per view
+                pool.shutdown()
         depths = [dep[f"depth_{i}"] for i in range(len(views))]
         scene = np.concatenate([D.points(v, z, mask=~m, stride=2) for v, z, m in zip(views, depths, drops)])
         near = np.linalg.norm(scene[:, :2] - xy, axis=1)
@@ -773,11 +901,78 @@ class RealExecutor:
                                 "a bit wider than width_m / 0.09), move_tool above position (+6 cm, same pitch/yaw), "
                                 "then move_tool to position, gripper(arm, 0), lift. Depth is from a single RGB model: "
                                 "heights can be ~1 cm off, so look() before closing.")
+        for s in enabled:                     # the grasps the "#pg" gate accepts: this call's, per arm
+            got = [dict(g, source=src) for src in ("graspnet", "top_down")
+                   for g in (result.get(src) if isinstance(result.get(src), list) else []) if g.get("arm") == s]
+            if got or s == arm:
+                self.planned_grasps[s] = got
         return result
 
+    def grasp_gate(self, arm: str) -> str | None:
+        """None if ``arm`` may close here; else why not. Only when require_plan_grasp (the "#pg" runs): the commanded
+        tool point must be within GRASP_GATE_M of a grasp position from the latest plan_grasp for that arm. Every
+        decision is logged (grasp_gate_log), so a run says which grasp source each close used."""
+        if not self.require_plan_grasp:
+            return None
+        p = np.asarray(self.twin.kinematics[arm].fk(self.q[arm])[0], float)
+        best = min(((float(np.linalg.norm(p - np.asarray(g["position"], float))), g)
+                    for g in self.planned_grasps.get(arm, [])), key=lambda t: t[0], default=None)
+        ok = best is not None and best[0] <= GRASP_GATE_M
+        self.grasp_gate_log.append({"t": round(time.time(), 2), "arm": arm, "tool_xyz": np.round(p, 4).tolist(),
+                                    "allowed": ok, "dist_m": None if best is None else round(best[0], 4),
+                                    "source": None if best is None else best[1]["source"]})
+        if ok:
+            return None
+        if best is None:
+            return (f"in this run the {arm} gripper closes only at a grasp from plan_grasp, and there is no plan_grasp "
+                    f"result for the {arm} arm yet: call plan_grasp first")
+        return (f"in this run the {arm} gripper closes only at a grasp from plan_grasp: the tool point "
+                f"{np.round(p, 3).tolist()} is {best[0] * 100:.1f} cm from the nearest one ({best[1]['source']} at "
+                f"{best[1]['position']}); move_tool there (within {GRASP_GATE_M * 100:.0f} cm) or call plan_grasp again")
+
+    def _beyond_reach(self, arm: str, point, slack: float) -> bool:
+        """True if NO joint angles put ``arm``'s tool point within ``slack`` of ``point``, so every IK there fails
+        (and its position error exceeds ``slack``). Bound by the triangle inequality: each joint's anchor is fixed in
+        the previous joint's link, and the tool point in the last one, so the tool point is never further from the
+        pan anchor (fixed: its parent is the base) than the sum of those fixed anchor-to-anchor lengths. Joint
+        limits are ignored: a lower bound on the miss, never more. Lets the search skip solves that must fail."""
+        cache = self.__dict__.setdefault("_reach_bound", {})
+        kin = self.twin.kinematics[arm]
+        off = tuple(np.asarray(kin.tool_offset, float).tolist())
+        if cache.get(arm, (None,))[0] != off:
+            import mujoco
+
+            d = mujoco.MjData(kin.model)
+            rng, ends = np.random.default_rng(0), []
+            for q in [np.zeros(5)] + [rng.uniform(-3.0, 3.0, 5) for _ in range(2)]:
+                d.qpos[kin.qpos_ids] = q
+                mujoco.mj_kinematics(kin.model, d)
+                tool = d.site_xpos[kin.site_id] + d.site_xmat[kin.site_id].reshape(3, 3) @ np.asarray(off)
+                pts = np.vstack([d.xanchor[kin.joint_ids], tool])
+                ends.append((pts[0].copy(), float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())))
+            c, r = ends[0]
+            if any(np.linalg.norm(c2 - c) > 1e-9 or abs(r2 - r) > 1e-9 for c2, r2 in ends[1:]):
+                c, r = c, math.inf               # not a fixed serial chain as assumed: never skip anything
+            cache[arm] = (off, c, r)
+        _, c, r = cache[arm]
+        return float(np.linalg.norm(np.asarray(point, float) - c)) > r + float(slack) + 1e-3
+
     def _camera_out(self, arm: str, q) -> bool:
-        """The wrist camera is on the arm's outer half (fingers-down approximation)."""
-        return abs(float(q[4]) - math.radians(CAMERA_SIDE_CENTER_DEG[arm])) < math.radians(90)
+        """Rule (user, 2026-12-04): the left arm's wrist camera mount is LEFT of its gripper, the right arm's RIGHT of
+        its gripper (world x: the left arm stands at -x, the right at +x). Checked from where the camera really is
+        at joints q (its fixed offset from the tool point, measured once in the station model), at any pitch/yaw.
+        Replaces a wrist-roll window that did not wrap angles (it called right-arm roll +120..+180 "inside")."""
+        if not hasattr(self, "_cam_off"):
+            self._cam_off = {}
+            for s in SIDES:
+                self.twin.set_arm_joints(s, self.q[s], gripper=self.g[s])
+            for s in SIDES:
+                p, R = self.twin.kinematics[s].fk(self.q[s])
+                c = np.asarray(self.twin.camera(f"{s}_wrist").world_from_camera, float)[:3, 3]
+                self._cam_off[s] = R.T @ (c - p)
+        p, R = self.twin.kinematics[arm].fk(q)
+        cam_x = float((p + R @ self._cam_off[arm])[0])
+        return cam_x < float(p[0]) if arm == "left" else cam_x > float(p[0])
 
     def _yaw_options(self, arm: str, goal, pitch_deg: float, yaw_deg: float) -> list[tuple[float, bool, str]]:
         """(yaw, symmetric_jaw, note) options for move_tool, best first. Of the two wrist flips of a jaw yaw
@@ -786,6 +981,8 @@ class RealExecutor:
         kin = self.twin.kinematics[arm]
         other = "left" if arm == "right" else "right"
         near = np.linalg.norm((self.twin.kinematics[other].fk(self.q[other])[0] - goal)[:2]) < NEAR_OTHER_M
+        if self._beyond_reach(arm, goal, _solve_default(kin, "position_tolerance_m", 0.004)):  # all would fail
+            return [(yaw_deg, True, "")]
         offsets = [0.0] + ([d for k in (10.0, 20.0, 30.0, YAW_GIVE_DEG) for d in (k, -k)] if near else [])
         hint = self.q[arm].copy()
         hint[4] = self.camera_out_roll[arm]
@@ -802,8 +999,12 @@ class RealExecutor:
 
     def _solve(self, arm: str, target: Pose5D, q_init, sym: bool):
         """IK that keeps the wrist camera on the outer side: warm start first (smooth paths), then a seed at the
-        camera-out roll, then fresh seeds from there. A solution with the camera inside is the last resort."""
+        camera-out roll, then fresh seeds from there. A pose only reachable with the camera inside is refused (rule in
+        _camera_out), never used."""
         kin = self.twin.kinematics[arm]
+        if self._beyond_reach(arm, target.position, _solve_default(kin, "position_tolerance_m", 0.004)):
+            # every solve below fails: only the last one's answer (the reason) is used
+            return kin.solve(target, q_init=q_init, random_restarts=6, symmetric_jaw=sym)
         res = kin.solve(target, q_init=q_init, random_restarts=0, symmetric_jaw=sym)
         if res.ok and self._camera_out(arm, res.q):
             return res
@@ -815,9 +1016,17 @@ class RealExecutor:
             alt = kin.solve(target, q_init=seed, random_restarts=0, symmetric_jaw=sym)
             if alt.ok and self._camera_out(arm, alt.q):
                 return alt
-        if res.ok:
-            return res                         # only the camera-inside flip reaches this pose (edge of reach)
-        return kin.solve(target, q_init=q_init, random_restarts=6, symmetric_jaw=sym)
+        last = kin.solve(target, q_init=q_init, random_restarts=6, symmetric_jaw=sym)
+        if last.ok and self._camera_out(arm, last.q):
+            return last
+        if res.ok or last.ok:                  # reachable, but only with the camera on the inner side
+            from dataclasses import replace
+            side = "left" if arm == "left" else "right"
+            return replace(res if res.ok else last, ok=False,
+                           reason=f"the {arm} wrist camera must stay on the {side} of its gripper and this pose is only "
+                                  f"reachable with it on the inner side (turn the jaw yaw 30-60 deg, or try another pitch "
+                                  f"or the other arm)")
+        return last
 
     def moving_tip_offset(self, arm: str, grip: float | None = None) -> np.ndarray:
         """Where the motorized (moving) jaw's tip is relative to the tool point, in the TOOL frame (columns: approach,
@@ -870,6 +1079,132 @@ class RealExecutor:
             return out
         return f"{out} [motorized jaw tip aimed at {np.round(goal, 3).tolist()}]"
 
+    # ---------------------------------------------------------------------------- preview (nothing moves)
+    def hand_pieces(self, arm: str, q=None, grip: float | None = None) -> list[np.ndarray]:
+        """World points of each shape of ``arm``'s hand (gripper body, moving jaw, wrist camera) in the station model
+        at joints ``q`` and opening ``grip`` (defaults: the commanded ones). Uses whatever gripper the model was built
+        with (its STL hulls)."""
+        import mujoco
+
+        m, d, rig = self.rig.m, self.rig.d, self.rig
+        rig.set_q(arm, self.q[arm] if q is None else q, (self.g[arm] if grip is None else float(grip)) * 100.0)
+        mujoco.mj_forward(m, d)
+        hand = {m.body(f"{arm}_gripper").id, m.body(f"{arm}_moving_jaw_so101_v1").id}
+        geoms = set(self._arm_geoms[arm]) | set(rig.arm[arm]["fingers"])
+        out = []
+        for g in sorted(geoms):
+            if int(m.geom_bodyid[g]) not in hand and "wrist_camera" not in (m.geom(g).name or ""):
+                continue
+            R, p = d.geom_xmat[g].reshape(3, 3), d.geom_xpos[g]
+            mid = int(m.geom_dataid[g])
+            if int(m.geom_type[g]) == mujoco.mjtGeom.mjGEOM_MESH and mid >= 0:
+                v = m.mesh_vert[m.mesh_vertadr[mid]: m.mesh_vertadr[mid] + m.mesh_vertnum[mid]]
+            else:                                            # primitives: their bounding box corners
+                s = np.asarray(m.geom_size[g], float)
+                t = int(m.geom_type[g])
+                if t == mujoco.mjtGeom.mjGEOM_SPHERE:
+                    s = np.array([s[0]] * 3)
+                elif t in (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CYLINDER):
+                    s = np.array([s[0], s[0], s[1] + (s[0] if t == mujoco.mjtGeom.mjGEOM_CAPSULE else 0.0)])
+                v = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float) * s
+            out.append(p + np.asarray(v, float) @ R.T)
+        return out
+
+    def preview_move(self, arm: str, x: float, y: float, z: float, pitch_deg: float = 90.0,
+                     yaw_deg: float | None = None, tip: str = "center", opening: float | None = None) -> dict:
+        """Plan move_tool exactly as it would run (same IK, fallbacks and safety checks) WITHOUT moving, and measure
+        the hand at the end: fingertips and hand to the table, to the other arm, its own links, all along the path.
+        ``opening``: also check the gripper set to this at the goal (e.g. open for a grasp approach).
+        Returns {"ok", "would", "end", "clearance_mm", "path_min_fingers_table_mm", ...}; the drawing comes from
+        preview_images()."""
+        import mujoco
+
+        if arm not in SIDES:
+            raise ValueError("arm must be 'left' or 'right'")
+        self._capture = []
+        try:
+            out = self.move_tool(arm, x, y, z, pitch_deg, yaw_deg, tip)
+        finally:
+            cap, self._capture = self._capture, None
+        self._preview = None
+        text = str(out)
+        if text.startswith("REFUSED") or not cap:
+            return {"ok": False, "would": text.replace("REFUSED", "would be REFUSED", 1), "moved": False}
+        rows = list(cap[-1][1])
+        q_end, g_end = {s: np.asarray(v).copy() for s, v in rows[-1][0].items()}, dict(rows[-1][1])
+        res: dict = {"ok": True, "would": text.replace("planned: ", "would run: ", 1), "moved": False}
+        if opening is not None:
+            g_end[arm] = float(np.clip(opening, 0.0, 1.0))
+            q_save, g_save = {s: self.q[s].copy() for s in SIDES}, dict(self.g)
+            self.q, self.g = {s: q_end[s].copy() for s in SIDES}, dict(rows[-1][1])
+            try:
+                why = self._clear([(q_end, g_end)])     # the jaw's whole sweep to that opening, at the goal
+            finally:
+                self.q, self.g = q_save, g_save
+            if why:
+                res.update(ok=False, would=res["would"] + f"; but setting the gripper to {g_end[arm]:.2f} there "
+                                                          f"would be refused: {why}")
+        for qd, gd in rows:                                  # the station's own bound on every hand pose
+            pose = self._pose_row(qd, gd)
+            far = max(float(np.abs(pose[s][0]).max()) for s in SIDES)
+            if far > STATION_POSE_LIMIT_M:
+                res.update(ok=False, would=res["would"] + f"; but the station would refuse a hand pose {far:.3f} m "
+                                                          f"from its base (limit {STATION_POSE_LIMIT_M} m)")
+                break
+        path_min = 1.0
+        for i, (qd, gd) in enumerate(rows):
+            if i % 3 and i != len(rows) - 1:
+                continue
+            for s in SIDES:
+                self.rig.set_q(s, qd[s], gd[s] * 100.0)
+            mujoco.mj_forward(self.rig.m, self.rig.d)
+            path_min = min(path_min, self._table_gaps(arm)[0])
+        for s in SIDES:
+            self.rig.set_q(s, q_end[s], g_end[s] * 100.0)
+        mujoco.mj_forward(self.rig.m, self.rig.d)
+        fingers, hand = self._table_gaps(arm)
+        self_gap, which = self._self_gap(arm)
+        other = self._gap(q_end, g_end)
+        kin = self.twin.kinematics[arm]
+        pose = pose5d_from_matrix(*kin.fk(q_end[arm]))
+        xyz_b, _ = self.rig.fk(arm, q_end[arm])
+        station_xyz = np.asarray(self.rig.to_world(arm, xyz_b), float)
+        res.update(
+            end={"tool_xyz_m": np.round(pose.position, 4).tolist(), "pitch_deg": round(float(pose.pitch_deg), 1),
+                 "yaw_deg": None if pose.yaw_deg is None else round(float(pose.yaw_deg), 1),
+                 "gripper": round(g_end[arm], 2), "seconds": round(len(rows) * DT, 1)},
+            clearance_mm={"fingertips_to_table": round(fingers * 1000, 1), "hand_to_table": round(hand * 1000, 1),
+                          "to_other_arm": round(other * 1000, 1) if other < SLOW_ZONE_M + 0.02 else
+                          f">{(SLOW_ZONE_M + 0.02) * 1000:.0f}",
+                          **({"own_links": round(self_gap * 1000, 1), "own_links_which": which}
+                             if self_gap < 0.02 else {})},
+            path_min_fingers_table_mm=round(path_min * 1000, 1))
+        off = float(np.linalg.norm(station_xyz - np.asarray(pose.position, float)))
+        if off > 0.003:
+            res["note"] = (f"the station's model of this arm (with its measured placement correction) puts the tool "
+                           f"point at {np.round(station_xyz, 4).tolist()}, {off * 1000:.0f} mm from the planned point: "
+                           f"the drawing shows the station model")
+        self._preview = (arm, rows, q_end, g_end, np.array([float(x), float(y), float(z)]))
+        return res
+
+    def preview_images(self) -> list[tuple[str, np.ndarray]]:
+        """The last preview_move drawn on the overhead image (planned hand cyan, current hand orange, tool path white,
+        target red), plus a 3x zoom around the planned hand."""
+        from ..tools.preview import draw_ghost
+
+        if not getattr(self, "_preview", None):
+            return []
+        arm, rows, q_end, g_end, target = self._preview
+        rgb = self.frames().get("overhead")
+        if rgb is None:
+            return []
+        planned = self.hand_pieces(arm, q_end[arm], g_end[arm])
+        current = self.hand_pieces(arm)
+        path = [self.rig.to_world(arm, self.rig.fk(arm, qd[arm])[0]) for qd, _ in rows[::2] + rows[-1:]]
+        over, zoom = draw_ghost(rgb, self._camera("overhead"), planned, current=current, path=path, target=target)
+        return [("overhead with the planned hand", over)] + ([("zoom x3 around the planned hand", zoom)]
+                                                            if zoom is not None else [])
+
     def _move_tool_any_pitch(self, arm: str, x: float, y: float, z: float, pitch_deg: float = 90.0,
                              yaw_deg: float | None = None) -> str:
         """As _move_tool, with pitch_deg as a preference: refused at that pitch, it tries the nearest other pitches
@@ -879,15 +1214,19 @@ class RealExecutor:
         if not str(out).startswith("REFUSED") or arm not in self.enabled:
             return out
         grid = np.arange(90.0, -0.1, -PITCH_STEP_DEG)
-        for p in sorted((float(g) for g in grid if abs(g - asked) > 1.0), key=lambda g: (abs(g - asked), -g)):
+        kin, goal = self.twin.kinematics[arm], np.array([x, y, max(float(z), MIN_TOOL_Z)])
+        tol = _solve_default(kin, "position_tolerance_m", 0.004)
+        # Beyond reach (a sure bound, see _beyond_reach): every pitch's goal IK fails, so each pitch below is refused
+        # for that alone (never lifted) and is skipped; past REACH_SHORT_OK_M the last resort cannot succeed either.
+        far = self._beyond_reach(arm, goal, tol)
+        for p in sorted((float(g) for g in grid if abs(g - asked) > 1.0 and not far), key=lambda g: (abs(g - asked), -g)):
             alt = self._move_tool_lifted(arm, x, y, z, p, yaw_deg)
             if not str(alt).startswith("REFUSED"):
                 return f"{alt} [pitch {asked:.0f} not possible there: used pitch {p:.0f}; use pitch_deg={p:.0f} for the " \
                        f"moves around this point too]"
         # Slightly beyond reach: go to the closest reachable point (any pitch) if it is within REACH_SHORT_OK_M.
-        kin, goal = self.twin.kinematics[arm], np.array([x, y, max(float(z), MIN_TOOL_Z)])
         best = None
-        for p in grid:
+        for p in ([] if far and self._beyond_reach(arm, goal, REACH_SHORT_OK_M) else grid):
             res = kin.solve(Pose5D(tuple(goal), float(p), None if yaw_deg is None else float(yaw_deg)),
                             q_init=self.q[arm], random_restarts=2)
             if best is None or res.position_error_m < best.position_error_m:
@@ -973,6 +1312,10 @@ class RealExecutor:
     def gripper(self, arm: str, opening: float) -> str:
         opening = float(np.clip(opening, 0.0, 1.0))
         start = self.g[arm]
+        if opening <= CLOSE_AT and opening < start:
+            why = self.grasp_gate(arm)
+            if why:
+                return f"REFUSED gripper {arm} -> {opening:.2f}: {why}. Nothing moved."
         rows = []
         for k in range(1, 13):                              # 0.6 s ramp, then 0.5 s to settle
             g = dict(self.g)
@@ -980,12 +1323,12 @@ class RealExecutor:
             rows.append(({s: self.q[s].copy() for s in SIDES}, g))
         rows += [rows[-1]] * 10
         out = self._commit(arm, rows, f"gripper {arm} -> {opening:.2f}")
-        if out.startswith("REFUSED") or opening > CLOSE_AT or opening >= start:
+        if out.startswith("REFUSED") or opening > CLOSE_AT or opening >= start or self._planning():
             return out
         # Closing: wait until it has run, so a wrist image taken next shows the closed jaws. Whether something is
         # held is judged from that image, never from the opening (a held towel read like empty jaws, 12-03 18:34).
         self.fresh_measurement()
-        time.sleep(0.3)                                    # a wrist frame from after the close
+        wait_fresh_frames(self.grabber, (f"{arm}_wrist",), cap_s=0.3)   # a wrist frame from after the close
         return out
 
     def home(self, arm: str) -> str:
@@ -997,6 +1340,7 @@ class RealExecutor:
         are stretched to the same duration, and the joined motion is checked (arm to arm, table) and run, so both
         start and finish together. `left` / `right`: {x, y, z, pitch_deg=90, yaw_deg=None, tip="center"}."""
         plans, notes = {}, []
+        outer = getattr(self, "_capture", None)       # planning inside run_sequence: keep its capture, move nothing
         for side, spec in (("left", left), ("right", right)):
             if side not in self.enabled:
                 return f"REFUSED move_arms: the {side} arm is not enabled in this station run. Nothing moved."
@@ -1005,7 +1349,7 @@ class RealExecutor:
                 out = self.move_tool(side, float(spec["x"]), float(spec["y"]), float(spec["z"]),
                                      float(spec.get("pitch_deg", 90.0)), spec.get("yaw_deg"), spec.get("tip", "center"))
             finally:
-                cap, self._capture = self._capture, None
+                cap, self._capture = self._capture, outer
             if str(out).startswith("REFUSED") or not cap:
                 return f"REFUSED move_arms: {side}: {out}"
             plans[side] = cap[-1][1]
@@ -1035,6 +1379,12 @@ class RealExecutor:
         """Both grippers in one motion (they open or close at the same time)."""
         goal = {"left": float(np.clip(left_opening, 0.0, 1.0)), "right": float(np.clip(right_opening, 0.0, 1.0))}
         start = dict(self.g)
+        for s in SIDES:
+            if goal[s] <= CLOSE_AT and goal[s] < start[s]:
+                why = self.grasp_gate(s)
+                if why:
+                    return (f"REFUSED grippers left -> {goal['left']:.2f}, right -> {goal['right']:.2f}: {why}. "
+                            "Nothing moved.")
         rows = []
         for k in range(1, 13):
             g = dict(self.g)
@@ -1043,17 +1393,133 @@ class RealExecutor:
             rows.append(({s: self.q[s].copy() for s in SIDES}, g))
         rows += [rows[-1]] * 10
         out = self._commit(SIDES, rows, f"grippers left -> {goal['left']:.2f}, right -> {goal['right']:.2f}")
-        if not out.startswith("REFUSED") and any(goal[s] <= CLOSE_AT and goal[s] < start[s] for s in SIDES):
+        if not out.startswith("REFUSED") and not self._planning() and \
+                any(goal[s] <= CLOSE_AT and goal[s] < start[s] for s in SIDES):
             self.fresh_measurement()
-            time.sleep(0.3)
+            wait_fresh_frames(self.grabber, tuple(f"{s}_wrist" for s in SIDES), cap_s=0.3)
+        return out
+
+    # ---------------------------------------------------------------------------- several motions, one call
+    SEQUENCE_ACTIONS = ("move_tool", "move_arms", "gripper", "gripper_arms", "home")
+
+    def _planning(self) -> bool:
+        return getattr(self, "_capture", None) is not None
+
+    def _sequence_step(self, st: dict) -> str:
+        a = st.get("action")
+        if a == "move_tool":
+            return self.move_tool(st["arm"], float(st["x"]), float(st["y"]), float(st["z"]),
+                                  float(st.get("pitch_deg", 90.0)), st.get("yaw_deg"), st.get("tip", "center"))
+        if a == "move_arms":
+            tip = st.get("tip", "center")
+            return self.move_arms({**st["left"], "tip": tip}, {**st["right"], "tip": tip})
+        if a == "gripper":
+            return self.gripper(st["arm"], float(st["opening"]))
+        if a == "gripper_arms":
+            return self.gripper_arms(float(st["left_opening"]), float(st["right_opening"]))
+        if a == "home":
+            return self.home(st["arm"])
+        raise ValueError(f"unknown sequence action {a!r} (one of {', '.join(self.SEQUENCE_ACTIONS)})")
+
+    def run_sequence(self, steps: list[dict]) -> dict:
+        """Several motions in ONE call. Every step is planned and checked first (same IK, fallbacks and safety
+        checks as its own tool), each from the state the steps before it leave; if any step is refused, NOTHING
+        moves. Then all of them are queued back to back, so the arms do not pause between steps.
+        Returns {"ran": bool, "steps": [result text per step], "refused": text or None, "closed": [arms closed]}."""
+        if not steps:
+            raise ValueError("steps is empty")
+        if len(steps) > MAX_SEQUENCE_STEPS:
+            raise ValueError(f"at most {MAX_SEQUENCE_STEPS} steps per sequence (got {len(steps)})")
+        q0, g0, hold0 = {s: self.q[s].copy() for s in SIDES}, dict(self.g), self._hold
+        q_start = {s: self.q[s].copy() for s in SIDES}
+        planned, closed = [], []
+        try:                                                   # 1. plan + check every step; nothing is queued
+            for i, st in enumerate(steps, 1):
+                g_before = dict(self.g)
+                self._capture = []
+                try:
+                    out = str(self._sequence_step(st))
+                finally:
+                    cap, self._capture = self._capture, None
+                if out.startswith("REFUSED") or not cap:
+                    return {"ran": False, "steps": [p[2] for p in planned],
+                            "refused": f"step {i} ({st.get('action')}): {out}. Nothing moved: no step ran."}
+                arms, rows, what = cap[-1]
+                if st.get("action") in ("gripper", "gripper_arms", "home"):   # these commit unchecked rows
+                    rows, why, slowed, stopped = self._soften(rows)
+                    why = why or self._clear(rows)
+                    if why:
+                        return {"ran": False, "steps": [p[2] for p in planned],
+                                "refused": f"step {i} ({st.get('action')}): REFUSED {what}: {why}. Nothing moved: "
+                                           f"no step ran."}
+                    what += stopped
+                for a in arms:                                 # the next step plans from where this one ends
+                    self.q[a] = np.asarray(rows[-1][0][a]).copy()
+                self.g = dict(rows[-1][1])
+                closed += [a for a in SIDES if self.g[a] <= CLOSE_AT and self.g[a] < g_before[a]]
+                planned.append((arms, rows, out.replace("planned: ", "", 1)))
+        finally:
+            self.q, self.g, self._hold = q0, g0, hold0
+        results = []                                           # 2. queue them all, then wait for the last
+        pipeline, self.pipeline = self.pipeline, True
+        try:
+            for i, (arms, rows, what) in enumerate(planned, 1):
+                out = self._commit(arms, rows, what, checked=True)
+                results.append(out)
+                if out.startswith("REFUSED"):                 # the station's pose bound; earlier steps do run
+                    self.drain()
+                    return {"ran": True, "steps": results, "refused": f"step {i}: {out} Steps after it did not run.",
+                            "closed": []}
+        finally:
+            self.pipeline = pipeline
+        self.drain()
+        reach = self._reach_note(q_start)                      # waits for a reading taken after the last step
+        if closed:                                             # a wrist frame from after the last close
+            wait_fresh_frames(self.grabber, tuple(f"{a}_wrist" for a in set(closed)), cap_s=0.3)
+        out = {"ran": True, "steps": [r.replace("queued: ", "done: ", 1) for r in results], "refused": None,
+               "closed": sorted(set(closed))}
+        if reach:
+            out["reach"] = reach.lstrip("; ")
         return out
 
 
 # ------------------------------------------------------------------------------------------------ ASPIRE agent
+def _strict_obj(props: dict) -> dict:
+    """An object schema strict tool use accepts: every field required, nothing else allowed."""
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+
+_ARM = {"type": "string", "enum": list(SIDES)}
+_NUM = {"type": "number"}
+_POSE = {"x": _NUM, "y": _NUM, "z": _NUM, "pitch_deg": _NUM, "yaw_deg": {"type": ["number", "null"]}}
+_TIP = {"type": "string", "enum": ["center", "moving"]}
+# move_sequence steps, one exact shape per action (strict mode: no optional fields, no array length limits; the
+# 1..MAX_SEQUENCE_STEPS limit is enforced by run_sequence)
+_SEQUENCE_STEPS = [
+    _strict_obj({"action": {"type": "string", "const": "move_tool"}, "arm": _ARM, **_POSE, "tip": _TIP}),
+    _strict_obj({"action": {"type": "string", "const": "move_arms"}, "left": _strict_obj(dict(_POSE)),
+                 "right": _strict_obj(dict(_POSE)), "tip": _TIP}),
+    _strict_obj({"action": {"type": "string", "const": "gripper"}, "arm": _ARM, "opening": _NUM}),
+    _strict_obj({"action": {"type": "string", "const": "gripper_arms"}, "left_opening": _NUM, "right_opening": _NUM}),
+    _strict_obj({"action": {"type": "string", "const": "home"}, "arm": _ARM}),
+]
+
+
 TOOLS = [
-    {"name": "look", "description": "Fresh images from the overhead and both wrist cameras, the commanded and "
-                                    "measured tool poses and the grippers' measured openings.",
-     "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "look", "description": "Fresh camera images, the commanded and measured tool poses and the grippers' "
+                                    "measured openings. cameras: which to see, from overhead, left_wrist, "
+                                    "right_wrist; an empty list means all three (overhead full size, wrists half "
+                                    "size). A single camera on its own comes at full size: e.g. [\"left_wrist\"] to "
+                                    "check a grasp up close. Fewer images keep each step cheaper and faster. "
+                                    "find: also find an object by description in the same call (exactly "
+                                    "localize_object on find_camera's image from this look, default overhead, at the "
+                                    "plane z = find_height_m, default 0.01), saving a round trip; null to only look.",
+     "input_schema": {"type": "object", "properties": {
+         "cameras": {"type": "array", "items": {"type": "string", "enum": ["overhead", "left_wrist", "right_wrist"]}},
+         "find": {"type": ["string", "null"]},
+         "find_camera": {"type": ["string", "null"], "description": "overhead, left_wrist or right_wrist"},
+         "find_height_m": {"type": ["number", "null"]}},
+                      "required": ["cameras", "find", "find_camera", "find_height_m"], "additionalProperties": False}},
     {"name": "find_color", "description": "Coloured blobs in one camera's current image (largest first): pixel "
                                           "centroid, box [u0,v0,u1,v1], area. Colours: red, orange, yellow, green, blue, "
                                           "purple, grey/dark.",
@@ -1104,7 +1570,9 @@ TOOLS = [
                                          "free). pitch is a preference: if impossible it uses the nearest pitch that "
                                          "works and says which; refused (nothing moves) only if no pitch reaches. Near the "
                                          "other arm it slows down and stops where the arms touch; it may turn the jaw "
-                                         "yaw up to 35 deg to keep the wrist camera on the outer side. The result says "
+                                         "yaw up to 35 deg to keep the wrist camera on the outer side. Rule: the left "
+                                         "arm's wrist camera always stays left of its gripper, the right arm's right of "
+                                         "its gripper; a pose that needs it on the inner side is refused. The result says "
                                          "when any of this happened. tip: \"center\" puts the point between the "
                                          "fingertips at (x, y, z); \"moving\" puts the motorized jaw's tip there "
                                          "instead (it is slightly shorter than the fixed jaw: use it for thin or flat "
@@ -1142,6 +1610,38 @@ TOOLS = [
     {"name": "home", "description": "Move one arm back to its start pose.",
      "input_schema": {"type": "object", "properties": {"arm": {"type": "string", "enum": list(SIDES)}},
                       "required": ["arm"], "additionalProperties": False}},
+    {"name": "move_sequence", "strict": False, "description": "Several motions in ONE call, for a planned series such as hover -> "
+                                             "descend -> close -> lift. Each step is planned and checked first "
+                                             "(same planning, fallbacks and safety checks as its own tool), each "
+                                             "from where the steps before it leave the arms. If ANY step would be "
+                                             "refused, NOTHING moves and the result says which step and why. "
+                                             "Otherwise all run back to back without pausing. Returns each step's "
+                                             "result (text, no images), plus the wrist image of any arm the "
+                                             "sequence closed. A step is {\"action\": ...} with the fields of that "
+                                             "tool: move_tool {arm, x, y, z, pitch_deg, yaw_deg, tip}, gripper "
+                                             "{arm, opening}, home {arm}, gripper_arms {left_opening, "
+                                             "right_opening}, move_arms {left: {x, y, z, pitch_deg, yaw_deg}, "
+                                             f"right: {{...}}, tip}}. At most {MAX_SEQUENCE_STEPS} steps.",
+     "input_schema": {"type": "object", "properties": {"steps": {"type": "array", "items": {"anyOf": _SEQUENCE_STEPS}}},
+                      "required": ["steps"], "additionalProperties": False}},
+    {"name": "preview_move", "strict": False, "description": "Plan a move_tool WITHOUT moving anything: the same planning and safety "
+                                            "checks move_tool runs, then the hand at the goal is measured and drawn. "
+                                            "Returns whether move_tool would run or be refused (and why), the pose "
+                                            "it would reach, the clearances in mm (fingertips and hand to the table, "
+                                            "to the other arm, along the path), and the overhead image with the "
+                                            "planned hand drawn in cyan (current hand orange, path white, target "
+                                            "red cross) plus a 3x zoom around it. opening: also check the gripper "
+                                            "set to this at the goal (e.g. open for a grasp approach), or null. "
+                                            "Objects on the table are not in the model: compare the drawn hand with "
+                                            "them in the image. ~1-2 s.",
+     "input_schema": {"type": "object", "properties": {"arm": {"type": "string", "enum": list(SIDES)},
+                                                       "x": {"type": "number"}, "y": {"type": "number"},
+                                                       "z": {"type": "number"}, "pitch_deg": {"type": "number"},
+                                                       "yaw_deg": {"type": ["number", "null"]},
+                                                       "tip": {"type": "string", "enum": ["center", "moving"]},
+                                                       "opening": {"type": ["number", "null"]}},
+                      "required": ["arm", "x", "y", "z", "pitch_deg", "yaw_deg", "tip", "opening"],
+                      "additionalProperties": False}},
     {"name": "locate", "description": "Where an object is: a vision model points at `description` in that camera's "
                                       "image and the pixel is projected to the plane z = height_m. Any object, any "
                                       "camera. Returns [x, y, z] m or an error if it is not visible.",
@@ -1161,6 +1661,7 @@ TOOLS = [
 # 0.08 is the threshold state()'s note already used (old jaws closed on nothing read 0.06-0.075); not re-measured
 # with the Fin-Ray fingers holding the 2 cm cube.
 CLOSE_AT = 0.1
+GRASP_GATE_M = 0.02    # "#pg" runs: how near a plan_grasp grasp the tool point must be for a close
 # The station's own bound on every hand pose it is sent (monitor.py put(): |x|, |y|, |z| <= 0.45 m in the arm's base
 # frame). A row past it makes the station refuse the whole answer; on 12-03 20:04 that ended a run (bridge retried).
 STATION_POSE_LIMIT_M = 0.45
@@ -1275,18 +1776,60 @@ def _jpeg_block(rgb: np.ndarray) -> dict:
                                         "data": base64.standard_b64encode(buf.getvalue()).decode()}}
 
 
-def _look_content(ex: RealExecutor) -> list:
-    """Overhead at full size (pixel_to_3d uses its pixels); wrist cameras at half size, enabled arms only."""
+def _look_content(ex: RealExecutor, cameras=None, frames: dict | None = None) -> list:
+    """Overhead at full size (pixel_to_3d uses its pixels); wrist cameras at half size, enabled arms only.
+    ``cameras``: only these (look(cameras=[...])); a single camera asked for alone comes at full size.
+    ``frames``: images already taken (else fresh ones)."""
+    if cameras:
+        bad = [c for c in cameras if c not in CAMS]
+        if bad:
+            raise ValueError(f"unknown camera {bad}: choose from {list(CAMS)}")
+    one = bool(cameras) and len(set(cameras)) == 1
     content = []
-    for cam, rgb in ex.frames().items():
+    for cam, rgb in (ex.frames() if frames is None else frames).items():
+        if cameras and cam not in cameras:
+            continue
         if cam != "overhead":
-            if cam.split("_")[0] not in ex.enabled:
+            if cam.split("_")[0] not in ex.enabled and not cameras:
                 continue
-            rgb = np.ascontiguousarray(rgb[::2, ::2])
-        content.append({"type": "text", "text": f"{cam} camera{'' if cam == 'overhead' else ' (half size)'}:"})
+            if not one:
+                rgb = np.ascontiguousarray(rgb[::2, ::2])
+        half = cam != "overhead" and not one
+        content.append({"type": "text", "text": f"{cam} camera{' (half size)' if half else ''}:"})
         content.append(_jpeg_block(rgb))
     content.append({"type": "text", "text": "commanded state: " + json.dumps(ex.state())})
     return content
+
+
+def _localize_content(ex: RealExecutor, res: dict) -> list:
+    """localize_object's result as tool content: the JSON plus that camera's image with the masks tinted."""
+    cam, rgb, found = ex._last_localize
+    img = np.asarray(rgb, float).copy()
+    tints = ([255, 0, 0], [0, 160, 255], [255, 200, 0])
+    for i, f in enumerate(found):                          # candidate 1 red, 2 blue, 3 yellow
+        m = np.asarray(f["_mask"], bool)
+        img[m] = img[m] * 0.45 + np.array(tints[i % 3], float) * 0.55
+    return [{"type": "text", "text": json.dumps(res) + f"\n{cam} with the masks (candidate 1 red, 2 blue, "
+                                                       f"3 yellow):"}, _jpeg_block(img.astype(np.uint8))]
+
+
+def _look_and_find(ex: RealExecutor, args: dict) -> list:
+    """look(find=...): one set of fresh frames, shown as look shows them, and SAM3 run on the find camera's frame
+    from that same set (one round trip instead of look then localize_object). A failed find does not lose the look."""
+    frames = ex.frames()
+    content = _look_content(ex, args.get("cameras") or None, frames=frames)
+    camera = args.get("find_camera") or "overhead"
+    height = args.get("find_height_m")
+    try:
+        if camera not in CAMS:
+            raise ValueError(f"find_camera must be one of {list(CAMS)}")
+        if frames.get(camera) is None:
+            raise ValueError(f"no frame from camera {camera!r}")
+        res = ex.localize_object(args["find"], camera, 0.01 if height is None else float(height), rgb=frames[camera])
+        return content + [{"type": "text", "text": f"find {args['find']!r} (localize_object on this {camera} image):"}] \
+            + _localize_content(ex, res)
+    except Exception as exc:
+        return content + [{"type": "text", "text": f"find {args['find']!r} failed: {type(exc).__name__}: {exc}"}]
 
 
 def run_tool(ex: RealExecutor, name: str, args: dict, locate_fn=None):
@@ -1295,7 +1838,9 @@ def run_tool(ex: RealExecutor, name: str, args: dict, locate_fn=None):
             raise ValueError("locate is not available in this run")
         return json.dumps(locate_fn(args["description"], args.get("height_m", 0.0), args.get("camera", "overhead")))
     if name == "look":
-        return _look_content(ex)
+        if args.get("find"):
+            return _look_and_find(ex, args)
+        return _look_content(ex, args.get("cameras") or None)
     if name == "find_color":
         return json.dumps(ex.find_color(args["camera"], args["color"]))
     if name == "pixel_to_3d":
@@ -1307,14 +1852,7 @@ def run_tool(ex: RealExecutor, name: str, args: dict, locate_fn=None):
                                         args.get("description")))
     if name == "localize_object":
         res = ex.localize_object(args["description"], args.get("camera", "overhead"), args.get("height_m", 0.01))
-        cam, rgb, found = ex._last_localize
-        img = np.asarray(rgb, float).copy()
-        tints = ([255, 0, 0], [0, 160, 255], [255, 200, 0])
-        for i, f in enumerate(found):                      # candidate 1 red, 2 blue, 3 yellow
-            m = np.asarray(f["_mask"], bool)
-            img[m] = img[m] * 0.45 + np.array(tints[i % 3], float) * 0.55
-        return [{"type": "text", "text": json.dumps(res) + f"\n{cam} with the masks (candidate 1 red, 2 blue, "
-                                                           f"3 yellow):"}, _jpeg_block(img.astype(np.uint8))]
+        return _localize_content(ex, res)
     if name == "move_tool":
         return ex.move_tool(args["arm"], args["x"], args["y"], args["z"], args.get("pitch_deg", 90.0), args.get("yaw_deg"),
                             args.get("tip", "center"))
@@ -1329,6 +1867,23 @@ def run_tool(ex: RealExecutor, name: str, args: dict, locate_fn=None):
                                                f"jaws?):"}, _jpeg_block(rgb)]
     if name == "home":
         return ex.home(args["arm"])
+    if name == "preview_move":
+        res = ex.preview_move(args["arm"], args["x"], args["y"], args["z"], args.get("pitch_deg", 90.0),
+                              args.get("yaw_deg"), args.get("tip", "center"), args.get("opening"))
+        content = [{"type": "text", "text": "PREVIEW, nothing moved: " + json.dumps(res)}]
+        for label, img in (ex.preview_images() if res.get("ok") or res.get("end") else []):
+            content += [{"type": "text", "text": label + ":"}, _jpeg_block(img)]
+        return content
+    if name == "move_sequence":
+        res = ex.run_sequence(list(args["steps"]))
+        text = json.dumps({k: v for k, v in res.items() if k != "closed"})
+        frames = ex.frames() if res.get("closed") else {}
+        content = [{"type": "text", "text": text}]
+        for a in res.get("closed") or []:
+            if frames.get(f"{a}_wrist") is not None:
+                content += [{"type": "text", "text": f"{a}_wrist after the close (is the object in the jaws?):"},
+                            _jpeg_block(frames[f"{a}_wrist"])]
+        return text if len(content) == 1 else content
     if name == "move_arms":
         tip = args.get("tip", "center")
         spec = {a: {"x": args[f"{a}_x"], "y": args[f"{a}_y"], "z": args[f"{a}_z"],
@@ -1364,7 +1919,9 @@ ASPIRE_SESSION_SYSTEM = (
     "work, look at why (the wrist camera at that moment, the measured gripper and tool position), change one thing "
     "based on what you saw, and try again; do not redo steps that already worked and do not go home unless an arm "
     "is in the way. The arms can act separately (move_tool, gripper: one arm at a time) or together (move_arms, "
-    "gripper_arms: both in one motion, starting and finishing at the same time). Reason briefly between calls.\n\n")
+    "gripper_arms: both in one motion, starting and finishing at the same time). When you already know the next "
+    "few motions (hover, descend, close, lift), send them as one move_sequence: all are checked before any moves, "
+    "and it saves a round trip per motion. Reason briefly between calls.\n\n")
 
 
 def _show_reasoning(ex, step: int, content, log_dir: Path, *, header: str | None = None,
@@ -1399,7 +1956,9 @@ def aspire_agent(ex: RealExecutor, task: str, coder, log_dir: Path, *, max_steps
     harness check accepts, or max_steps. One conversation for the whole run; skill notes are proposed at the end."""
     system = ASPIRE_SESSION_SYSTEM + ROBOT_BRIEF + skill_library()
     tools = TOOLS if locate_fn else [t for t in TOOLS if t["name"] != "locate"]
-    messages = [{"role": "user", "content": [{"type": "text", "text": f"Task: {task}"}] + _look_content(ex)}]
+    rule = (" (In this run the gripper closes only at a grasp position returned by plan_grasp for that arm, within "
+            f"{GRASP_GATE_M * 100:.0f} cm.)" if ex.require_plan_grasp else "")
+    messages = [{"role": "user", "content": [{"type": "text", "text": f"Task: {task}{rule}"}] + _look_content(ex)}]
     result: dict = {"success": False, "summary": "", "steps": 0}
     nudged = False
     attempts = 0                                           # grasp closes made in this run
@@ -1444,6 +2003,14 @@ def aspire_agent(ex: RealExecutor, task: str, coder, log_dir: Path, *, max_steps
                                 attempts += 1
                             if call.name == "gripper_arms":
                                 attempts += sum(float(args[f"{a}_opening"]) <= CLOSE_AT for a in SIDES)
+                        if call.name == "move_sequence" and '"ran": true' in (
+                                out if isinstance(out, str) else out[0]["text"]):
+                            moved = True
+                            for st in args.get("steps", []):
+                                if st.get("action") == "gripper" and float(st.get("opening", 1)) <= CLOSE_AT:
+                                    attempts += 1
+                                if st.get("action") == "gripper_arms":
+                                    attempts += sum(float(st.get(f"{a}_opening", 1)) <= CLOSE_AT for a in SIDES)
                         err = False
                     except RunAborted:
                         raise
@@ -1563,33 +2130,73 @@ def done(success, summary=""): return _call("done", bool(success), str(summary))
 '''
 
 
+def program_sandbox_mode() -> str:
+    """Where model-written programs may run: "macos" (sandbox-exec), "wsl" (the Windows laptop: bubblewrap inside
+    WSL), "bwrap" (Linux), "none" (only with SO101_ALLOW_UNSANDBOXED=1) or "refuse". Same rule as PyRUA's cells."""
+    from .pyrua_agent import sandbox_mode
+
+    return sandbox_mode()
+
+
+def _program_script(code: str) -> str:
+    # print() goes to stderr as it happens (stdout is the robot-call pipe), so the page can show it live.
+    return (RPC_STUB + "\nimport contextlib as _cl\nsys.stderr.reconfigure(line_buffering=True)\n"
+            "with _cl.redirect_stdout(sys.stderr):\n    exec(compile(" + repr(code) + ", 'program', 'exec'), {**globals()})\n")
+
+
+def _program_sandbox(code: str) -> tuple[list[str], Path, dict]:
+    """(argv, workdir, extra Popen kwargs) that run ``code`` with no network and no access beyond its robot-call
+    pipe. Refuses where there is no sandbox: unsandboxed, a program would reach the station on 127.0.0.1:8104 and so
+    the arms, past every check."""
+    import tempfile
+    import uuid
+
+    from .sandbox import PROFILE, _scratch
+
+    mode = program_sandbox_mode()
+    if mode == "refuse":
+        raise RuntimeError(f"program mode needs a sandbox and there is none for {sys.platform} here "
+                           "(SO101_PYRUA_SANDBOX=macos|wsl|bwrap): use ASPIRE steps mode")
+    if mode == "wsl":                              # the Windows laptop: bubblewrap inside WSL (no /mnt/c automount)
+        from .pyrua_agent import WSL_DISTRO, WSL_USER
+
+        rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        unc = Path(rf"\\wsl.localhost\{WSL_DISTRO}\home\{WSL_USER}\so101\capx")
+        (unc / rid).mkdir(parents=True, exist_ok=True)
+        launcher = (Path(__file__).parent / "bwrap_program.sh").read_bytes().replace(b"\r\n", b"\n")
+        (unc / "bwrap_program.sh").write_bytes(launcher)
+        (unc / rid / "program.py").write_bytes(_program_script(code).encode("utf-8"))
+        h = f"/home/{WSL_USER}/so101"
+        py = os.environ.get("SO101_PYRUA_WSL_PYTHON", f"{h}/.venv-vision/bin/python")
+        cmd = ["wsl.exe", "-d", WSL_DISTRO, "-u", WSL_USER, "--", "sh", f"{h}/capx/bwrap_program.sh",
+               f"{h}/bin/bwrap", py, f"{h}/capx/{rid}"]
+        env = {"PATH": os.environ.get("PATH", ""), "PYTHONUTF8": "1",
+               **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if "SYSTEMROOT" in os.environ else {})}
+        return cmd, unc / rid, {"env": env, "encoding": "utf-8"}
+    workdir = Path(tempfile.mkdtemp(prefix="so101-real-", dir=_scratch())).resolve()
+    script = workdir / "program.py"
+    script.write_text(_program_script(code))
+    if mode == "bwrap":
+        import shutil
+
+        bwrap = os.environ.get("SO101_BWRAP") or shutil.which("bwrap") or str(Path.home() / "so101/bin/bwrap")
+        return (["sh", str(Path(__file__).parent / "bwrap_program.sh"), bwrap, sys.executable, str(workdir)],
+                workdir, {"env": {"PATH": "/usr/bin:/bin"}})
+    cmd = [sys.executable, "-I", str(script)]
+    if mode == "macos":
+        cmd = ["/usr/bin/sandbox-exec", "-p", PROFILE.format(workdir=workdir)] + cmd
+    return cmd, workdir, {"env": {"PATH": "/usr/bin:/bin"}}
+
+
 def capx_program(ex: RealExecutor, code: str, locate_fn, log_dir: Path) -> dict:
     """Run a CaP-X program in the no-network sandbox; its robot calls come back over a JSON pipe. ``ex.console(line)``
     (optional, set by the bridge) gets the program's output and each robot call as they happen."""
     import threading
 
     say = getattr(ex, "console", None) or (lambda line: None)
-    if sys.platform != "darwin" and os.environ.get("SO101_ALLOW_UNSANDBOXED") != "1":
-        # Only macOS has the no-network sandbox here. Elsewhere (the robot laptop's Windows bridge) the program would
-        # run with full access to the station on 127.0.0.1:8104, i.e. straight to the arms past every check.
-        raise RuntimeError("program mode needs the macOS sandbox and this bridge runs on " + sys.platform +
-                           ": use ASPIRE steps mode here (no generated code runs), or the Mac bridge "
-                           "(scripts/start_bridge.sh --mac) for CaP-X / ASPIRE program mode")
-    from .sandbox import PROFILE, _scratch
-
-    import tempfile
-
-    workdir = Path(tempfile.mkdtemp(prefix="so101-real-", dir=_scratch())).resolve()
-    script = workdir / "program.py"
-    # print() goes to stderr as it happens (stdout is the robot-call pipe), so the page can show it live.
-    script.write_text(RPC_STUB + "\nimport contextlib as _cl\nsys.stderr.reconfigure(line_buffering=True)\n"
-                      "with _cl.redirect_stdout(sys.stderr):\n    exec(compile(" + repr(code) + ", 'program', 'exec'), {**globals()})\n")
-    cmd = [sys.executable, "-I", str(script)]
-    if sys.platform == "darwin":
-        cmd = ["/usr/bin/sandbox-exec", "-p", PROFILE.format(workdir=workdir)] + cmd
-    env = {"PATH": "/usr/bin:/bin"}
+    cmd, workdir, popen_kw = _program_sandbox(code)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            env=env, bufsize=1)
+                            bufsize=1, **popen_kw)
     err_lines: list[str] = []
 
     def _read_err():
@@ -1681,7 +2288,7 @@ def judge_goal(ex: RealExecutor, task: str, coder) -> tuple[bool | None, str]:
         return None, "no judge: unchecked"
     if getattr(ex, "pipeline", False):
         ex.drain()
-    time.sleep(0.5)                                        # frames from after the last motion
+    wait_fresh_frames(ex.grabber, CAMS, cap_s=0.5)         # frames from after the last motion
     imgs = [b for b in _look_content(ex) if not (b.get("type") == "text" and b["text"].startswith("commanded"))]
     try:
         _, text = coder.complete(JUDGE_SYSTEM, [{"role": "user", "content": [
@@ -1701,7 +2308,11 @@ def judge_goal(ex: RealExecutor, task: str, coder) -> tuple[bool | None, str]:
 
 
 def check_done(ex: RealExecutor, task: str, locate_fn, coder) -> tuple[bool | None, str]:
-    """done(True): the measured check where it applies, else (or when it cannot decide) the independent judge."""
+    """done(True): the measured check where it applies, else (or when it cannot decide) the independent judge.
+    With the bridge, the run's own independent check (ex.done_gate: the same one verify.json grades with)."""
+    gate = getattr(ex, "done_gate", None)
+    if gate is not None:
+        return gate()
     ok, evidence = verify_goal(ex, task, locate_fn) if locate_fn else (None, "no locate")
     if ok is not None:
         return ok, evidence
@@ -1717,7 +2328,7 @@ def verify_goal(ex: RealExecutor, task: str, locate_fn) -> tuple[bool | None, st
         return None, "no automatic check for this task"
     color, target = m.group(1).lower(), m.group(3)
     ex.drain()
-    time.sleep(0.5)                                        # a camera frame taken after the last motion
+    wait_fresh_frames(ex.grabber, ("overhead",), cap_s=0.5)   # a camera frame taken after the last motion
     try:
         blobs = ex.find_color("overhead", color)
         goal = locate_fn(target, CHECK_HEIGHT_M, "overhead")

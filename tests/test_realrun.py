@@ -34,7 +34,8 @@ def test_finray_station_model():
         return
     from harness.real.rigmodel import RigModel
 
-    from so101_adapter.realrun import finray
+    from so101_adapter.grippers import load
+    from so101_adapter.realrun import gripper
 
     import json
     from pathlib import Path
@@ -43,7 +44,7 @@ def test_finray_station_model():
 
     # the stock export explicitly: RigModel()'s default file is harness-0d's choice (their Fin-Ray file since 12-02)
     stock_g = json.loads((Path(rigmodel.__file__).resolve().parent / "rig_geometry.json").read_text())
-    stock, fr = RigModel(stock_g), finray.rig_model()
+    stock, fr = RigModel(stock_g), gripper.rig_model(prof=load("finray"))
     a = fr.arm["right"]
     names = [fr.m.geom(g).name for g in a["fingers"]]
     assert any("finray_blade_a" in n for n in names) and not any("sph_tip" in n for n in names)
@@ -57,7 +58,7 @@ def test_finray_station_model():
         fr.set_q(side, fr.arm[side]["home_q"], 0.0)
         fr.forward()
         p = fr.d.xmat[gb].reshape(3, 3).T @ (fr.d.site_xpos[sid] - fr.d.xpos[gb])
-        np.testing.assert_allclose(p, finray.STATION_TCP[side], atol=1e-9)
+        np.testing.assert_allclose(p, load("finray").station_tcp(side), atol=1e-9)
     # the blades reach lower than the stock fingertips
     import mujoco
 
@@ -84,12 +85,15 @@ def test_finray_closed_calibration_closes_the_gap(tmp_path, monkeypatch):
         return
     import json
 
-    from so101_adapter.realrun import finray
+    from so101_adapter.grippers import load
+    from so101_adapter.realrun import gripper
 
+    prof = load("finray")
     cal = tmp_path / "cal.json"
-    cal.write_text(json.dumps({s: {"closed_rad": finray.hulls()["closed_rad"]} for s in ("left", "right")}))
-    monkeypatch.setattr(finray, "CALIBRATION", cal)
-    gap = finray.rig_model().jaw_gap("left")
+    cal.write_text(json.dumps({"gripper": "finray",
+                               **{s: {"closed_rad": prof.geometry()["closed_rad"]} for s in ("left", "right")}}))
+    monkeypatch.setattr(gripper, "CALIBRATION", cal)
+    gap = gripper.rig_model(prof=prof).jaw_gap("left")
     assert gap[0, 1] < 0.001            # gripper 0 = blades meeting
 
 
@@ -99,9 +103,10 @@ def test_finray_right_gripper_is_the_mirror_build():
         return
     import mujoco
 
-    from so101_adapter.realrun import finray
+    from so101_adapter.grippers import load
+    from so101_adapter.realrun import gripper
 
-    r = finray.rig_model()
+    r = gripper.rig_model(prof=load("finray"))
 
     def shapes(side):
         gb = r.m.body(f"{side}_gripper").id
@@ -125,3 +130,20 @@ def test_finray_right_gripper_is_the_mirror_build():
             b = np.sort(np.round(right[k], 5), axis=0)
             assert np.abs(a - b).max() < 1e-4, k
     np.testing.assert_allclose(r.jaw_gap("left"), r.jaw_gap("right"), atol=1e-6)
+
+
+def test_calibration_applies_only_to_its_gripper(tmp_path, monkeypatch):
+    """A servo calibration measured with one gripper is not applied to another profile."""
+    import json
+
+    from so101_adapter.grippers import load
+    from so101_adapter.realrun import gripper
+
+    cal = tmp_path / "cal.json"
+    cal.write_text(json.dumps({"gripper": "finray", "left": {"closed_rad": -0.3}}))
+    monkeypatch.setattr(gripper, "CALIBRATION", cal)
+    assert gripper.closed_rad("left", load("finray")) == -0.3
+    assert gripper.calibration_for(load("stock")) == {}
+    assert gripper.closed_rad("left", load("stock")) == load("stock").closed_rad()
+    cal.write_text(json.dumps({"left": {"closed_rad": -0.3}}))      # untagged: not assumed to be any gripper
+    assert gripper.calibration_for(load("finray")) == {}

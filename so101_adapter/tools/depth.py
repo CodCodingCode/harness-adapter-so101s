@@ -113,7 +113,7 @@ SCAN_OFFSETS = ((0.03, 0.0), (0.0, 0.03), (-0.03, 0.0), (0.0, -0.03), (0.0, 0.0)
 
 def wrist_scan_cloud(robot, estimator: DepthEstimator, arm: str, xy, *, height_m: float = 0.10,
                      radius_m: float = 0.12, target_radius_m: float = 0.06, min_z_m: float = 0.005) -> DepthCloud:
-    """The measured recipe (scripts/grasp_eval.py): hover ``arm``'s wrist camera fingers-down at 5 points around
+    """The measured recipe (benchmarks/grasp_eval.py): hover ``arm``'s wrist camera fingers-down at 5 points around
     ``xy`` (a carved estimate), estimate posed depth over those views, drop the robot's own pixels, keep the scene
     within ``radius_m`` and call everything above the table within ``target_radius_m`` the target.
     MOVES THE ARM. Views are ordered with the centre view first (express clouds in it for Contact-GraspNet)."""

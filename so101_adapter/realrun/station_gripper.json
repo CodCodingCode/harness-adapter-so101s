@@ -1,0 +1,5 @@
+{
+  "gripper": "finray",
+  "tcp_in_gripper": {"left": [-0.0141, 0.0001, -0.1036], "right": [0.0141, 0.0001, -0.1036]},
+  "note": "What the station (C:\\robot\\real) is set up for: dream_kin.TCP_IN_GRIPPER, the Fin-Ray hulls of its table backstop (the profile's geometry.json, deployed there as finray_geometry.json) and so101_real.GRIPPER_CLOSES_UP={'right'}. Deployed 2026-12-02 (backups .deploy_backup\\20261202_204548, _204941). Update this file only after deploying another gripper's values there."
+}

@@ -93,15 +93,19 @@ toolkit call.
     unchanged. Nothing in so101_sim is edited: the swap hooks its per-arm build. The geometry is ported
     from rl-pinch's `wrist_camera.py`; `SO101_WRIST_MOUNT=menagerie` restores the stand-in. so101_sim draws
     both wrist mounts in geom group 5, which is hidden by default, so turn on `opt.geomgroup[5]` to see them
-    in a free-camera render (see `videos/wrist_mount_before_after.png`).
-  - **Fin-Ray grippers** (`finray_gripper.py`), on both real arms since 2026-12-02. The twin swaps the
-    stock jaws for the Fin-Ray jaws and TPU blades from the sim repo's registered model
+    in a free-camera render (see `examples/media/wrist_mount_before_after.png`).
+  - **Swappable grippers** (`so101_adapter/grippers`, profiles in [`grippers/`](grippers/README.md)). The
+    gripper is a profile: a folder with `gripper.json` and STL files. `scripts/build_gripper.py` measures it
+    and checks it in the twin and the station model. Select one with `SO101_GRIPPER` or
+    `grippers/active.txt`. The default profile is `finray`, described next.
+  - **Fin-Ray grippers** (profile `grippers/finray/`, builder `pi_sim`), on both real arms since 2026-12-02.
+    The twin swaps the stock jaws for the Fin-Ray jaws and TPU blades from the sim repo's registered model
     (`robots/so101/sim/pi_sim_so101`, its rigid mode; the meshes are used in place because their licence
     says not to publish them).
-    - **Right arm, mirror build:** the gripper is mirrored in the gripper frame's x, as
-      `realrun/finray.py` mirrors the station model. The wrist camera is not mirrored.
+    - **Right arm, mirror build:** the profile's `mirror_arms`. The gripper is mirrored in the gripper frame's
+      x, in the twin and in the station model (`realrun/gripper.py`). The wrist camera is not mirrored.
     - **Gripper range:** −0.283 rad, where the blades meet, to 1.745 rad.
-    - **Tool point:** moved to `realrun.finray.TWIN_TOOL_POINT_M`, the point the live agent already used.
+    - **Tool point:** the profile's `tool_point.twin`, the point the live agent already used.
     - **Right gripper at rest:** opened past about 35% at home, the mirrored moving jaw hits the right
       shoulder. The station's own model agrees (15–22 mm deep). So the idle right gripper rests at 25% open,
       and pick-and-place "released" means no jaw touches the cube, instead of both grippers more than 70%
@@ -147,7 +151,7 @@ Every `harness` flag works. Inside, `twin_backend()` swaps `Sim`, `IKSolver` and
 ### ASPIRE: a fourth benchmark, `so101`
 
 ```bash
-scripts/patch_aspire.sh                 # once per ASPIRE checkout; idempotent
+patches/apply_aspire.sh                 # once per ASPIRE checkout; idempotent
 cap-harness run --benchmark so101 --suite so101 --task-id 0 --seed 1 \
     --program examples/aspire/pick_place_oracle.py --output-root outputs
 ```
@@ -183,8 +187,8 @@ reset with saved init states crashed without it.
 
 ```bash
 cd ../CaP-X
-python -m capx.envs.launch --config-path ../harness-adapter-so101s/capx_configs/so101_pick_place_oracle.yaml
-python -m capx.envs.launch --config-path ../harness-adapter-so101s/capx_configs/so101_pick_place.yaml \
+python -m capx.envs.launch --config-path ../harness-adapter-so101s/so101_adapter/integrations/capx_configs/so101_pick_place_oracle.yaml
+python -m capx.envs.launch --config-path ../harness-adapter-so101s/so101_adapter/integrations/capx_configs/so101_pick_place.yaml \
     --model <model> --server-url <openai-compatible endpoint>     # LLM run: costs money per trial
 ```
 
@@ -201,8 +205,13 @@ python -m capx.envs.launch --config-path ../harness-adapter-so101s/capx_configs/
 ## Real rig: Claude dry runs from the station page (localhost:8104)
 
 The station page has a **Policy** selector: Dream-1 (unchanged), **ASPIRE · Claude** or **CaP-X · Claude**. The
-change is in `C:\robot\real\monitor.html` only (`station/monitor.html.patch`); `monitor.py` is not touched.
+change is in `C:\robot\real\monitor.html` only (`patches/station-monitor.html.patch`); `monitor.py` is not touched.
 The station loads the page at startup.
+
+`scripts/start_bridge.sh` starts the bridge and its perception servers. Nothing in the repo names a machine: with
+`SO101_LAPTOP=<ssh host>` (plus `SO101_LAPTOP_PYTHON`, `SO101_LAPTOP_ROOT`, `SO101_WSL_USER`) in the gitignored
+`.env`, it runs the stack on that Windows+WSL laptop through `scripts/laptop_start.py` and tunnels ports 8104–8106 to
+localhost. Without `SO101_LAPTOP` it runs everything on the local machine.
 
 What happens when you press **Start dry run** with ASPIRE or CaP-X selected:
 

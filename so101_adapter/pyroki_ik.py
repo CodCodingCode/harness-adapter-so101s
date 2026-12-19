@@ -393,6 +393,37 @@ class So101PyrokiArm:
         seeds += [rng.uniform(lo, hi) for _ in range(RANDOM_SEEDS)]
         return seeds
 
+    def _solve_inputs(self, target: Pose5D, q_init, world: dict, symmetric_jaw: bool):
+        """(rest, target args, masks, margins) for the compiled stage-2 solve, built the same way for a real solve
+        and for warmup() (same shapes and dtypes, so warmup's compile is the one solve reuses)."""
+        import jax.numpy as jnp
+
+        masks = {k: jnp.asarray(self.world_mask if k != "other_arm" else np.ones(self.num_spheres)) for k in world}
+        margins = {k: self._margin(k) for k in world}
+        rest = np.asarray(q_init if q_init is not None else np.zeros(5), float)
+        yaw = math.radians(target.yaw_deg) if target.yaw_deg is not None else 0.0
+        args = (jnp.asarray(target.position), math.radians(target.pitch_deg), yaw,
+                0.0 if target.yaw_deg is None else 1.0, 1.0 if symmetric_jaw else 0.0)
+        return rest, args, masks, margins
+
+    def warmup(self, world: dict | None = None, q=None) -> None:
+        """Compile now what the first solve would otherwise compile (JAX traces on first call, seconds): the
+        clearance check for one pose and for a straight path, and the stage-2 solver, for this world's shape (its
+        obstacle kinds and sphere counts; a world of another shape, e.g. with extra obstacles, compiles again)."""
+        import jax.numpy as jnp
+
+        if self._jit is None:
+            self._build()
+        world = self.world() if world is None else world
+        lo, hi = self.limits.T
+        q = np.clip(np.zeros(5) if q is None else np.asarray(q, float), lo, hi)
+        self.collision_report(q, world)
+        self.path_report(q, q, world)
+        pos, rot = self.fk(q)
+        target = pose5d_from_matrix(pos, rot)
+        rest, args, masks, margins = self._solve_inputs(target, q, world, True)
+        np.asarray(self._jit(jnp.asarray(q), jnp.asarray(rest), *args, world, masks, margins))
+
     def solve(self, target: Pose5D, q_init=None, *, world: dict | None = None, symmetric_jaw: bool = True,
               position_tolerance_m: float = 0.004, angle_tolerance_deg: float = 4.0,
               require_clear_path: bool = False) -> IKResult:
@@ -404,12 +435,7 @@ class So101PyrokiArm:
         if self._jit is None:
             self._build()
         world = self.world() if world is None else world
-        masks = {k: jnp.asarray(self.world_mask if k != "other_arm" else np.ones(self.num_spheres)) for k in world}
-        margins = {k: self._margin(k) for k in world}
-        rest = np.asarray(q_init if q_init is not None else np.zeros(5), float)
-        yaw = math.radians(target.yaw_deg) if target.yaw_deg is not None else 0.0
-        args = (jnp.asarray(target.position), math.radians(target.pitch_deg), yaw,
-                0.0 if target.yaw_deg is None else 1.0, 1.0 if symmetric_jaw else 0.0)
+        rest, args, masks, margins = self._solve_inputs(target, q_init, world, symmetric_jaw)
         lo, hi = self.limits.T
         candidates = []
 
@@ -492,6 +518,13 @@ class So101PyrokiPair:
             parts = [self.arms[o].spheres_world(joints[o]) for o in others]
             spheres = (np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]))
         return self.arms[arm].world(other_arm_spheres=spheres, extra=extra)
+
+    def warmup(self, joints: dict | None = None, *, extra=()) -> None:
+        """Compile every arm's solver for the world the pair builds (the other arm as spheres): see
+        So101PyrokiArm.warmup. ``joints``: any joints of the right shape (zeros by default)."""
+        joints = joints or {a: np.zeros(5) for a in self.arms}
+        for arm, a in self.arms.items():
+            a.warmup(self.world_for(arm, joints, extra=extra), joints.get(arm))
 
     def solve(self, arm: str, target: Pose5D, joints: dict, *, extra=(), **kwargs) -> IKResult:
         return self.arms[arm].solve(target, joints.get(arm), world=self.world_for(arm, joints, extra=extra), **kwargs)

@@ -106,7 +106,9 @@ class ClaudeCoder:
         t0 = time.perf_counter()
         response = self.client.beta.messages.create(
             model=self.model, max_tokens=self.max_tokens, system=system, messages=messages,
-            tools=[{**t, "strict": True} for t in tools],
+            # strict by default; a tool may opt out with "strict": False (move_sequence: its step shapes compiled to a
+            # grammar the API refused as too large, 12-04 15:59; run_sequence validates every step itself)
+            tools=[{"strict": True, **t} for t in tools],
             thinking={"type": "adaptive", "display": "summarized"},
             # the run's effort, chosen on the station page (default medium: at low the live agent settled for one
             # attempt and "wrapped up", 12-03 19:3x; medium is the starting point for multistep tool use)
@@ -140,11 +142,23 @@ class MockCoder:
               ("gripper", {"arm": "right", "opening": 0.3}), ("home", {"arm": "right"}),
               ("done", {"summary": "mock script finished"})]
 
+    # PyRUA (cells): the same small motion as SCRIPT, written as two cells
+    PYRUA_SCRIPT = [
+        ("python", {"code": "s = robo.state()\nprint(s.right.enabled, s.right.commanded_xyz)\n"
+                            "robo.set_gripper('right', robo.OPEN)\n"
+                            "m = robo.move_to('right', (0.11, -0.05, 0.10))\nprint(m.ok, m.message)\n"
+                            "robo.show('overhead')"}),
+        ("python", {"code": "m = robo.move_to('right', (0.11, -0.05, 0.06))\nprint(m.ok, m.reached)\n"
+                            "g = robo.set_gripper('right', 0.3)\nprint(g.ok)\nrobo.home('right')"}),
+        ("finish", {"status": "success", "summary": "mock script finished"}),
+    ]
+
     def complete_tools(self, system: str, messages: list, tools: list, label: str, run_cap_usd: float = 3.0):
         from types import SimpleNamespace
 
         step = sum(1 for m in messages if m["role"] == "assistant")
-        name, args = self.SCRIPT[min(step, len(self.SCRIPT) - 1)]
+        script = self.PYRUA_SCRIPT if any(t["name"] == "python" for t in tools) else self.SCRIPT
+        name, args = script[min(step, len(script) - 1)]
         return [SimpleNamespace(type="tool_use", name=name, input=args, id=f"mock{step}")]
 
 

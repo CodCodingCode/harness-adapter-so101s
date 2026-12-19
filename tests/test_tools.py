@@ -131,7 +131,7 @@ def test_station_robot_offline():
     """StationRobot over a RealExecutor with a fake station consuming rows: tools work, unsafe moves are refused."""
     from PIL import Image
 
-    from so101_adapter.realrun import finray
+    from so101_adapter.realrun import gripper
     from so101_adapter.realrun.live_agent import START_Q_DEG, RealExecutor
     from so101_adapter.realrun.station_robot import StationRobot
 
@@ -145,7 +145,7 @@ def test_station_robot_offline():
         b = io.BytesIO()
         Image.fromarray(scene.render(cam)).save(b, format="JPEG")
         Grabber.latest[cam] = (time.time(), b.getvalue())
-    ex = RealExecutor(finray.rig_model(), Grabber(), start_q={s: np.radians(v) for s, v in START_Q_DEG.items()})
+    ex = RealExecutor(gripper.rig_model(), Grabber(), start_q={s: np.radians(v) for s, v in START_Q_DEG.items()})
     stop = threading.Event()
 
     def station():

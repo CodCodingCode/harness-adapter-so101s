@@ -16,6 +16,10 @@ run writes proposals   ->   the user reviews   ->   promoted into a topic file h
 
 - After every ASPIRE program run, the run's model writes notes from that run only into `proposed/<run folder>.md`,
   each as trigger, what to do, and evidence (what happened in that run). Nothing in `proposed/` reaches a later run.
+- After every run that the independent check (`runs/real/<run>/verify.json`, tools/verify.py) does not pass, a
+  second Claude that did not run it reviews the log and writes `proposed/<run folder>.review.md`: what happened,
+  the root cause, and changes per skill file with evidence (realrun/review.py; `SO101_REVIEW=0` turns it off).
+  Same rule: nothing there reaches a run until promoted.
 - An entry moves into a topic file only with the user's OK.
 - Every entry carries its evidence and a status:
   - **confirmed**: a live run that used it succeeded. Name the run folder(s) under `runs/real/`.

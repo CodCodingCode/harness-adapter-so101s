@@ -1,0 +1,14 @@
+{
+  "name": "finray",
+  "description": "Fin-Ray jaws with TPU blades on both real arms since 2026-12-02; the right arm is a mirror build. Twin: the sim repo's rigid Fin-Ray model (builder pi_sim). Station hulls: geometry.json, built by build_geometry.py here.",
+  "license": "Meshes: 'SO101 Robot Arm Fin-Ray Gripper' by GauravMM (MakerWorld Exclusive License). Used in place from the sim repo; do not publish.",
+  "builder": "pi_sim",
+  "assets": "../../../../so101/sim/pi_sim_so101/pi_sim/assets/finray_gripper",
+  "geometry": "geometry.json",
+  "mirror_arms": ["right"],
+  "tool_point": {
+    "station": [-0.0141, 0.0001, -0.1036],
+    "twin": [0.0058, -0.00022, -0.10213]
+  },
+  "rest_opening": {"mirrored": 0.25}
+}

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -58,7 +59,7 @@ def _cap():
     except ImportError as exc:
         raise ImportError("cap_harness (ASPIRE) is not importable: install harness/ASPIRE") from exc
     if "so101" not in contracts.JOINT_DIMENSIONS:
-        raise RuntimeError("ASPIRE is missing the so101 patch: run harness-adapter-so101s/scripts/patch_aspire.sh")
+        raise RuntimeError("ASPIRE is missing the so101 patch: run harness-adapter-so101s/patches/apply_aspire.sh")
     return contracts, ApiError, ErrorCode
 
 
@@ -510,12 +511,19 @@ class So101PyrokiIKProvider(So101IKProvider):
         super().__init__(adapter, solver=None)
         self.require_clear_path = require_clear_path
         self._pyroki = None
+        self._lock = threading.Lock()
         self.extra_obstacles: tuple = ()
+
+    def prepare(self) -> None:
+        """Build the solver (and compile it, PyrokiIK warms up) on a background thread now, so the first IK call
+        does not pay for it. Used when pyroki is the run's IK; otherwise it is built on first use."""
+        threading.Thread(target=lambda: self.solver, daemon=True, name="pyroki-build").start()
 
     @property
     def solver(self):
-        if self._pyroki is None:
-            self._pyroki = PyrokiIK(self.adapter.twin.model, require_clear_path=self.require_clear_path)
+        with self._lock:
+            if self._pyroki is None:
+                self._pyroki = PyrokiIK(self.adapter.twin.model, require_clear_path=self.require_clear_path)
         self._pyroki.extra_obstacles = self.extra_obstacles
         return self._pyroki
 
@@ -621,9 +629,12 @@ def build_cap_api(adapter: So101AspireAdapter, *, recorder=None, trace=None):
     segmentation = trace(So101SegmentationProvider(
         segmenter, robot_pixels=lambda camera, size: adapter.robot.robot_pixels(camera, size)), f"so101-{segmenter.name}")
     ik_providers = {IK_SOLVER: trace(So101IKProvider(adapter), IK_SOLVER)}
-    if pyroki_available():   # "pyroki" = collision-aware 5-DoF IK; only when pyroki/JAX are installed here
-        ik_providers["pyroki"] = trace(So101PyrokiIKProvider(adapter), "pyroki")
     default_ik = _setting("IK", IK_SOLVER)
+    if pyroki_available():   # "pyroki" = collision-aware 5-DoF IK; only when pyroki/JAX are installed here
+        pyroki_provider = So101PyrokiIKProvider(adapter)
+        if default_ik == "pyroki":
+            pyroki_provider.prepare()            # build + compile now, not on the first move
+        ik_providers["pyroki"] = trace(pyroki_provider, "pyroki")
     if default_ik not in ik_providers:
         raise RuntimeError(f"SO101_IK={default_ik!r} is not available here; "
                            f"choose from {sorted(ik_providers)} (pyroki needs `pip install pyroki`)")

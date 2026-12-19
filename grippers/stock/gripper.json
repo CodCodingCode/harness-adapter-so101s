@@ -1,0 +1,5 @@
+{
+  "name": "stock",
+  "description": "The stock SO-101 jaws (robotstudio SO-ARM100/101), as so101_sim and the station model build them.",
+  "builder": "stock"
+}

@@ -197,6 +197,24 @@ def _inside(camera: CameraModel, mask: np.ndarray, points: np.ndarray, margin_px
     return out
 
 
+def _carve_cells(cells: np.ndarray, views, heights, tolerance_px: int) -> np.ndarray:
+    """Table cells (N, 2) whose columns, sampled at ``heights``, project inside every view's (dilated) mask.
+
+    Each test only projects the cells still standing: a cell's verdict depends on that cell alone, so this is the
+    same as testing every cell at every height, with far fewer projections once most cells are carved away."""
+    keep = np.ones(len(cells), bool)
+    heights = list(heights)
+    heights = heights[:1] + heights[-1:] + heights[1:-1]   # foot and top first: together they carve the most
+    for cam, mask in views:
+        loose = _dilate(mask, tolerance_px)
+        for z in heights:
+            idx = np.flatnonzero(keep)
+            if len(idx) == 0:
+                return keep
+            keep[idx] = _inside(cam, loose, np.column_stack([cells[idx], np.full(len(idx), z)]))
+    return keep
+
+
 def _carved_area(cam: CameraModel, mask: np.ndarray, seeds: np.ndarray, table_z: float, height_m: float,
                  cell_m: float, tolerance_px: int) -> float:
     """Footprint area (m^2) that one view's mask carves on its own, on a coarse grid over its seed points."""
@@ -204,10 +222,8 @@ def _carved_area(cam: CameraModel, mask: np.ndarray, seeds: np.ndarray, table_z:
     lo, hi = seeds[:, :2].min(axis=0) - 0.01, seeds[:, :2].max(axis=0) + 0.01
     gx, gy = np.meshgrid(np.arange(lo[0], hi[0], cell), np.arange(lo[1], hi[1], cell))
     cells = np.column_stack([gx.ravel(), gy.ravel()])
-    loose = _dilate(mask, tolerance_px)
-    keep = np.ones(len(cells), bool)
-    for z in np.linspace(table_z + 0.1 * height_m, table_z + 0.98 * height_m, 5):
-        keep &= _inside(cam, loose, np.column_stack([cells, np.full(len(cells), z)]))
+    keep = _carve_cells(cells, [(cam, mask)], np.linspace(table_z + 0.1 * height_m, table_z + 0.98 * height_m, 5),
+                        tolerance_px)
     return float(keep.sum()) * cell ** 2
 
 
@@ -272,12 +288,7 @@ def localize(views: Sequence[tuple[CameraModel, np.ndarray]], *, height_m: float
     heights = np.linspace(table_z + 0.1 * height_m, top - 0.02 * height_m, 5)
 
     def carve(subset) -> np.ndarray:
-        keep = np.ones(len(cells), bool)
-        for cam, mask in subset:
-            loose = _dilate(mask, tolerance_px)
-            for z in heights:
-                keep &= _inside(cam, loose, np.column_stack([cells, np.full(len(cells), z)]))
-        return keep
+        return _carve_cells(cells, subset, heights, tolerance_px)
 
     # Each view alone, then all together. A view whose mask is cut by an occluder (the arm, very often)
     # carves away real footprint, so the joint result is used only while it still has the object's size.

@@ -17,6 +17,8 @@ from .robot import ARMS, Robot, TwinRobot
 from .segment import AutoSegmenter, ColorSegmenter, Mask, Sam3Segmenter, Segmenter, make_segmenter
 from .spec import ToolSpec, call, namespace, python_api_doc
 from .toolkit import KnownObject, Toolkit, yaw_choices
+from .verify import Verifier
+from .preview import draw_ghost
 
 __all__ = [
     "ARMS", "Robot", "TwinRobot",
@@ -26,4 +28,5 @@ __all__ = [
     "IKSolver", "DlsIK", "PyrokiIK", "make_ik", "pyroki_available", "to_pose5d",
     "Toolkit", "KnownObject", "yaw_choices",
     "ToolSpec", "call", "namespace", "python_api_doc",
+    "Verifier", "draw_ghost",
 ]

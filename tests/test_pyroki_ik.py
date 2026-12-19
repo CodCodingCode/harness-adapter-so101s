@@ -107,3 +107,32 @@ def test_refuses_a_target_the_other_arm_occupies(setup):
     assert plain.ok and _collides(tw, {"left": plain.q, "right": right.q})
     res = pair.solve("left", target, {"left": HOME_Q, "right": right.q})
     assert not res.ok and "other_arm" in res.reason, res.reason
+
+
+def test_warmup_compiles_before_first_solve(setup):
+    """warmup() compiles the clearance checks and the stage-2 solver; the first real calls after it are fast."""
+    import time
+
+    import jax.numpy as jnp
+
+    tw, pair = setup
+    joints = {"left": HOME_Q.copy(), "right": HOME_Q.copy()}
+    pair.warmup(joints)
+    arm = pair.arms["left"]
+    world = pair.world_for("left", joints)
+    t0 = time.perf_counter()
+    arm.collision_report(joints["left"], world)
+    arm.path_report(joints["left"], joints["left"], world)
+    target = Pose5D((-0.05, 0.12, 0.08), 90.0, 30.0)
+    rest, args, masks, margins = arm._solve_inputs(target, joints["left"], world, True)
+    np.asarray(arm._jit(jnp.asarray(joints["left"]), jnp.asarray(rest), *args, world, masks, margins))
+    assert time.perf_counter() - t0 < 1.0          # compiled already (cold: ~5 s)
+
+
+def test_pyroki_ik_tool_warms_in_background(setup):
+    from so101_adapter.tools.ik import PyrokiIK
+
+    tw, _ = setup
+    ik = PyrokiIK(tw.model)
+    ik.wait_warm(120)
+    assert ik._warm is None and ik.warmup_error is None

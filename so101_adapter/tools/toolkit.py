@@ -269,6 +269,18 @@ class Toolkit:
         """Return ``arm`` to its rest posture."""
         return self._done(self.robot.home(self._arm(arm)), "home")
 
+    # ------------------------------------------------------------------------------------------- checking
+    def verifier(self):
+        """An independent checker of a run's result (tools/verify.py) over this robot's cameras: call snapshot()
+        before the first motion and verify(task, claim) at the end. For the HARNESS, not a model tool: the model
+        must not grade itself. Jaw gaps are used when the robot offers jaw_gap_m(arm)."""
+        from .verify import Verifier
+
+        gap = getattr(self.robot, "jaw_gap_m", None)
+        return Verifier(frames=lambda: {c: self.robot.frame(c) for c in self.robot.camera_names},
+                        camera=self.robot.camera, view=self.overhead,
+                        gaps=(lambda: {a: gap(a) for a in self.robot.arms}) if callable(gap) else None)
+
     # ------------------------------------------------------------------------------------------- specs
     def specs(self, include: Sequence[str] | None = None, exclude: Sequence[str] = ()) -> list[ToolSpec]:
         """Every tool as a harness-neutral ToolSpec (JSON-friendly arguments and results)."""
